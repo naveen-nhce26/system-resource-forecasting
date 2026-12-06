@@ -1,0 +1,41 @@
+(.venv) PS C:\project\video-intelligence-v2> python pipeline.py
+>> 
+
+==================================================================================
+  VIDEO INTELLIGENCE PIPELINE V2 — AUTOMATIC MULTILINGUAL VISUAL ENGINE
+==================================================================================
+  Source Video       : C:\project\video-intelligence-v2\input\sample_video.mp4
+  Output Directory   : C:\project\video-intelligence-v2\output
+  Unique Frames Dir  : C:\project\video-intelligence-v2\output\unique_keyframes
+
+[ STAGE 1 / 5 : VIDEO FRAME EXTRACTION ]
+----------------------------------------------------------------------------------
+  Action             : Video unchanged — reusing existing extracted frames
+  Result             : 616 frames ready @ 29.989776212654778 FPS
+
+[ STAGE 2 / 5 : FRAME QUALITY SCORING & ADAPTIVE DEDUPLICATION ]
+----------------------------------------------------------------------------------
+  Action             : Computing sharpness & perceptual scene signatures...
+  Adaptive Cutoffs   : {'global_phash_cutoff': 1.0, 'local_edge_shift_cutoff': 0.005} (derived from video stats)
+  Result             : 616 total frames -> 57 unique scene keyframes selected
+
+[ STAGE 3 / 5 : UNIFIED MULTILINGUAL OCR (SCREEN + ZOOMED/DESKEWED REGIONS) ]
+----------------------------------------------------------------------------------
+  Action             : Initializing automatic multilingual PaddleOCR engine...
+  Registry Discovered: 15 supported language models ready on demand
+download https://paddleocr.bj.bcebos.com/PP-OCRv3/multilingual/Multilingual_PP-OCRv3_det_infer.tar to C:\Users\u1241860.QAMR-ACCOUNTS/.paddleocr/whl\det\ml\Multilingual_PP-OCRv3_det_infer\Multilingual_PP-OCRv3_det_infer.tar
+100%|██████████████████████████████████████████████████████████████████████████| 3.85M/3.85M [00:12<00:00, 307kiB/s]
+download https://paddleocr.bj.bcebos.com/PP-OCRv4/multilingual/te_PP-OCRv4_rec_infer.tar to C:\Users\u1241860.QAMR-ACCOUNTS/.paddleocr/whl\rec\te\te_PP-OCRv4_rec_infer\te_PP-OCRv4_rec_infer.tar
+100%|█████████████████████████████████████████████████████████████████████████| 22.7M/22.7M [00:18<00:00, 1.21MiB/s]
+download https://paddleocr.bj.bcebos.com/PP-OCRv4/multilingual/ta_PP-OCRv4_rec_infer.tar to C:\Users\u1241860.QAMR-ACCOUNTS/.paddleocr/whl\rec\ta\ta_PP-OCRv4_rec_infer\ta_PP-OCRv4_rec_infer.tar
+100%|██████████████████████████████████████████████████████████████████████████| 22.7M/22.7M [00:38<00:00, 593kiB/s]
+download https://paddleocr.bj.bcebos.com/PP-OCRv4/multilingual/ka_PP-OCRv4_rec_infer.tar to C:\Users\u1241860.QAMR-ACCOUNTS/.paddleocr/whl\rec\ka\ka_PP-OCRv4_rec_infer\ka_PP-OCRv4_rec_infer.tar
+100%|█████████████████████████████████████████████████████████████████████████| 7.92M/7.92M [00:01<00:00, 5.86MiB/s]
+  [001/057]   0.00s -   0.17s | frame_000000.jpg | Screen: 17 | Zoomed: 04 | Azithro-500 Use: Bacterial Infections (Respiratory,Skin, Ear) Dosage: R Azithromycin Tablets IP 500 mg once daily (for 3 days) Azithro-500 Duration: 500 mg 3 Days Sunvita 3Tablets Common Side Effects: Nausea, Stomach upset, Diarrhea Pharma Sunvitao Common Side Et Common Side Effeci
+  [002/057]   0.20s -   0.33s | frame_000006.jpg | Screen: 17 | Zoomed: 04 | Azithro-500 Use: Bacterial Infections (Respiratory,Skin, Ear) Dosage: R Azithromycin Tablets IP 500 mg once daily (for 3 days) Azithro-500 Duration: 500mg 3 Days Sunvita 3Tablets Common Side Effects: Nausea, Stomach upset, Diarrhea Pharma Diarrbe Common Side Et Common Side Effeci
+  [003/057]   0.37s -   0.37s | frame_000011.jpg | Screen: 17 | Zoomed: 03 | Azithro-500 Use: Bacterial Infections (Respiratory,Skin, Ear) Dosage: R Azithromycin Tablets IP 500 mg once daily (for 3 days) Azithro-500 Duration: 500mg 3 Days Sunvita 3Tablets Common Side Effects: Nausea, Stomach upset Diarrhea Pharma Sunvitao Common Side Effeci
+  [004/057]   0.40s -   0.97s | frame_000017.jpg | Screen: 17 | Zoomed: 04 | Azithro-500 Use: Bacterial Infections (Respiratory,Skin, Ear) Dosage: R Azithromycin Tablets IP 500 mg once daily (for 3 days) Azithro-500 Duration: 500mg 3 Days Sunvita 3Tablets Common Side Effects: Nausea, Stomach upset Diarrhea Sunvitao Pharma Common Side Et Common Side Effeci
+  [005/057]   1.00s -   3.07s | frame_000030.jpg | Screen: 16 | Zoomed: 04 | Azithro-500 Use: Bacterial Infections (Respiratory,Skin, Ear) Dosage: R Azithromycin Tablets IP  500 mg once daily (for 3 days) Azithro-500 Duration: 500 mg 3 Days 3 Tablets Common Side Effects: Nausea, Stomach upset, Diarrhea Sunvita Pharma Sunvitao Common Side Et
+  [006/057]   3.10s -   3.10s | frame_000093.jpg | Screen: 35 | Zoomed: 33 | ME IFEF FEJZ JE Ei E (eGFR  90 mL/min) 60-89) [eGFR 30-59] 30 I g8 1g 8  I g  12 Img  12 J Meropenem (IV) AR/AK 750 mg 1 1 1 1 Levofloxacin (PO/IV) 15-20 mg/kg 15 mg/kg 15 mg/kg (Vancomycin) (IV)  8-12J\ 5 12  ೯ 24 J 10-20 g/mL) mg/kg  8J 10 mg/kg  12 J\10 mg/kg  24 J\f 05 mg/kg  24 J (Acyclovir) (IV) eGFR1mL/min/1.73m : 1g12 500mg12 AR/#LK 500mg1 10mg/kg8 10 mg/kg1210 mg/kg24 క E Tj$ JAE POM JeGFR 500 ச1 J+చ=i+iy 250 mg1 500 mg12J Ht *ట! At 10mg/kg1210 mg eGFRmL/min/1.73m Leoaekac. Ez-- 500mg 1g1 250 జ1 ng/kg 12J\J (cc-osyioa) eirKSu| த n2)
+  [007/057]   3.13s -   3.13s | frame_000094.jpg | Screen: 36 | Zoomed: 38 | ME IJjFEK- FJZ EJ Ei E (eGFR  90 mL/min) 60-89) (eGFR30-59) 30 I g 8 1 g 8J\y I g  12 Img  12 J Meropenem (IV) AR/AK 750 mg 1 1 1 1 Levofloxacin (PO/IV) 15-20 mg/kg 15 mg/kg 15 mg/kg tiIl    (Vancomycin) (IV)  8-12J\ 5 12  ೯ 24 J (10-20 g/mL) 10 mg/kg  8 J\f  mgkg  24 J 05 mg/kg  24 J (Acyclovir) (IV) eGFR1mL/min/1.73m : క Azir IF/FசIk JAE nL/min) POM leropenem 500 ச1 eGFR60-89 1g12 500mg12 500mg1 250 mg1 Jiaie x z i 500 mg12J =pi] AR/K 10 mg/kg12J Hబ 10 mg/kg12 At *LKA! 10mg/kg1210 mg eGFRmL/min/1.73m Hi. (mL/min/1.73 m2) 500mg 1g1 250 జ1 ng/kg 10mg/kg24 10 mg/kg24J (sc-ocyuoa) GGFK ?U n2) e  i gi t i e.
+  [008/057]   3.17s -   3.17s | frame_000095.jpg | Screen: 35 | Zoomed: 34 | ME IJjFEzK- FJZ EJ Ei E EGFR  90 mL/min 60-89) (eGFR30-59) 30 I g 8 1 g 8J\y I g  12 Img  12 J Meropenem (IV) A # 750 mg 1 1 1 1 Levofloxacin (PO/IV)  mg/kg 15 mg/kg 15 mg/kg (Vancomycin) (IV)  8-12J\ 5 12  ೯ 24 J 10-20 g/mL) mg/kg 8J 10 mg/kg  12 J\10 mg/kg  24 J\f 05 mg/kg  24 J (Acyclovir) (IV) eGFR1mL/min/1.73m : క Azir ETj$ IF/FசIk AK 15-20mg/kg JAE nL/min) POM AR/ 15-20 500 ச1 eGFR60-89 1g12 500mg12 500mg1 250 mg1 Jiaie x z i 500 mg12J 10mg/kg8 Hబ 10mg/kg1210 mg eGFRmL/min/1.73m -20 mg/kg 500mg 1g1 250 ng/kg 12J\J (cc-ocyioa) GGFK  ?U n2) e  i gi t i e.
