@@ -1,0 +1,104 @@
+Act as a Principal Computer Vision, OCR, and Multimodal AI Systems Architect. I am developing "Video Intelligence Pipeline V2", a domain-agnostic visual extraction engine that converts raw video streams into structured, timestamp-aligned visual evidence (`output/visual_evidence.json`) with 100% information recall and zero hardcoded domain heuristics. In later milestones, this visual timeline will be fused with Whisper ASR transcripts for LLM-based summarization and visual-vs-audio fact verification.
+
+Analyze the complete 5-stage system specification, mathematical foundations, reference code logic, empirical experiments, and verified benchmark results below. Provide a comprehensive, deeply technical explanation that covers:
+1. Detailed mechanics, data flow, and Python implementation logic of all 5 stages.
+2. Exact deep learning models and classical computer vision algorithms used inside each stage, and why they outperform alternative approaches.
+3. Complete mathematical formulations and intuitive explanations for every computation (timestamp mapping, Laplacian variance sharpness, 2D DCT perceptual hashing, Hamming distance, Canny edge shift, adaptive quantile thresholding, DBNet differentiable binarization, SVTR/CRNN CTC decoding, dynamic resolution rescaling, minimum-area rectangle tilt estimation, 2D affine rotation deskewing, and Jaccard temporal consolidation).
+4. Engineering trade-offs: what we experimented with, what failed in practice, how we fixed it, and why this conservative dual-pass architecture is optimal for downstream multimodal LLMs.
+5. Architectural blueprint for our immediate next milestone: adding true multilingual text extraction (Hindi, Telugu, Tamil, Kannada, etc.) on top of our verified English baseline without degrading English accuracy.
+
+---
+
+### COMPLETE SYSTEM SPECIFICATION & BENCHMARK DATA
+
+#### Input Video Benchmark (`sample_video.mp4`)
+- **Duration:** `24.614 seconds`
+- **Frame Rate:** `29.982936540180386 FPS`
+- **Total Raw Frames:** `738 frames`
+- **Visual Complexity (9 distinct scenes):**
+  1. `00:00–00:01`: Dosing guide slide + glass beaker with tiny volume graduations (`10 mL`, `7.5 mL`, `5 mL`, `2.5 mL`) and fractions (`1/2 teaspoon = 2.5 mL`, `3/4 teaspoon = 3.75 mL`, `1 1/2 tablets = 750 mg`).
+  2. `00:02–00:03`: Dense multi-column clinical lab table (`Warfarin`, `Heparin`, `Apixaban`, `Rivaroxaban`, target INR ranges, half-lives, adjustment fractions `+/- 1/4 dose`, `1/2 bolus`, `15 mg + 1/2 tab`).
+  3. `00:04–00:05`: Dual bar + line chart (`Clinical Trial Efficacy & Adverse Event Rates (N = 1,250)` with 8 bar/line percentages `18.4%` to `84.2%`, `25.5%` to `8.7%`, x-axis `Week 2–12`, and statistical callout `Relative Risk Reduction: 3/5 (60.0%)`, `p < 0.001`).
+  4. `00:06–00:11`: Live speaker holding a tilted physical medicine box (`AUGMENTIN 625 DUO`, `Amoxicillin 500 mg + Clavulanic Acid 125 mg`, `10 Tablets | MRP ₹223.50`, `gsk` logo, `Apollo Hospitals` coat badge).
+  5. `00:12–00:13`: Physical products on desk (`Rx`, `TRETINOIN 0.025% CREAM`, `Net Wt. 20 g`, `Apply 1/2 pea-sized amount`, `COUGH RELIEF SYRUP`, `100 mL`, `Dextromethorphan`, `10 mg / 5 mL`).
+  6. `00:14–00:15`: Dual comparison cards (`Dose Adjustment Based on Renal Function`, `Normal Renal Function (eGFR ≥ 90)` vs `Moderate Impairment (eGFR 30 - 59)`, dosing rules, and formula `Dose (Adjusted) = Standard Dose × Adjustment Ratio`).
+  7. `00:16–00:20`: Speaker pointing at screen (`Standard Prescription Abbreviations`: `OD`, `BD`, `TDS`, `SOS` + small background wall poster `Cardiovascular System`).
+  8. `00:21–00:22`: Angled foil blister pack (`METFORMIN SR 500 mg`, `Batch No. B409 | Exp 11/2027`) + syringe graduations (`0.5 mL` to `2.5 mL`).
+  9. `00:23–00:24`: Text-heavy executive audit summary (`Pharmacovigilance Audit Summary – Q4 2026`, paragraph metrics `480`, `1/8 (12.5%)`, `98.75%`, `4.5 weeks`, and KPI cards `480`, `12.5% (60/480)`, `0.25% (1/400)`).
+
+---
+
+### STAGE-BY-STAGE TECHNICAL DETAILS, MATHS & CODE LOGIC
+
+#### Stage 1: Video Frame Extraction (`preprocessing/frame_extractor.py`)
+- **Logic:** Computes a deterministic video fingerprint (file size, mtime/hash) compared against cached metadata so unchanged videos skip decoding, while new/updated videos refresh cleanly. Extracts all frames sequentially via `cv2.VideoCapture` and maps frame index `i` to exact timestamp `t_i = i / FPS`.
+- **Code Pattern:**
+  ```python
+  cap = cv2.VideoCapture(str(video_path))
+  fps = cap.get(cv2.CAP_PROP_FPS)
+  idx = 0
+  while True:
+      ok, frame = cap.read()
+      if not ok:
+          break
+      t_sec = round(idx / fps, 3)
+      cv2.imwrite(str(frames_dir / f"frame_{idx:06d}.jpg"), frame)
+      idx += 1
+Use code with caution.
+• Output: 738 raw frames + frame_metadata.json.
+
+Stage 2: Frame Quality Scoring & Adaptive Deduplication (preprocessing/frame_quality_analyzer.py & frame_selector.py)
+
+• Logic: Eliminates redundant static frames (96.7% compute reduction) without dropping subtle localized edits (like a single table cell update) and selects the sharpest frame inside every static interval to avoid motion blur or fade transitions.
+• Mathematical Formulations:
+	1. Focus / Sharpness Score (Variance of the Laplacian):
+Convolves grayscale image I with discrete 2nd-derivative kernel K = [[0, 1, 0], [1, -4, 1], [0, 1, 0]] to get L = I * K, then computes spatial variance:
+Sharpness(I) = Var(L) = (1 / (W * H)) * sum_{x,y} (L(x,y) - mean(L))^2
+(In our benchmark: crisp digital slides scored 650–768, while handheld motion frames scored 252, allowing the selector to pick the clearest frame in that hold).
+	2. Global Scene Change (2D DCT Perceptual Hash + Hamming Distance):
+Resizes grayscale frame to 32x32, applies 2D Discrete Cosine Transform C(u,v), extracts top-left 8x8 low-frequency coefficients (64 values), thresholds against their median m to produce a 64-bit hash H in {0,1}^64, and measures bit differences between consecutive frames:
+D_Hamming(H_t, H_{t-1}) = sum_{k=1..64} 1[H_t[k] != H_{t-1}[k]]
+	3. Local Change Detection (Normalized Canny Edge Shift):
+Computes binary Canny edge maps E_t and E_{t-1} and measures pixel-wise edge displacement:
+Delta_edge(t) = (1 / (W * H)) * sum_{x,y} |E_t(x,y) - E_{t-1}(x,y)|
+	4. Data-Driven Adaptive Thresholds:
+Computes global_phash_cutoff (1.0) and local_edge_shift_cutoff (0.005) dynamically from the video's own frame-to-frame statistical distribution rather than hardcoded constants.
+• Output: 738 raw frames -> 24 sharp unique keyframes (output/unique_keyframes/).
+
+Stage 3: Dual-Pass Unified OCR (ocr/paddleocr_processor.py & ocr/unified_frame_extractor.py)
+
+• Neural Network Architecture (PaddleOCR PP-OCR):
+	1. Text Detection — DBNet (Differentiable Binarization Network): CNN + FPN predicts pixel probability map P(x,y) and adaptive threshold map T(x,y), computing differentiable binarization B_hat(x,y) = 1 / (1 + exp(-k * (P(x,y) - T(x,y)))) to produce tight 4-point polygons (bbox_poly) around arbitrary-angle text.
+	2. Orientation Classifier (use_angle_cls=True): Detects 0° vs 180° text inversion.
+	3. Text Recognition — SVTR / CRNN + CTC Loss: Encodes visual feature slices across the text box and decodes character sequences via Connectionist Temporal Classification (CTC) without requiring character-level segmentation.
+• Dynamic Resolution Scaling (_prepare_image):
+Scales images relative to PaddleOCR's native det_limit_side_len = 960 up to safe_max_side = 1920 via s = min(1.0, 1920 / max(W, H)), then projects polygon coordinates back to original resolution via (x_orig, y_orig) = (x_det / s, y_det / s) so tiny syringe/beaker markings remain legible.
+• Dual-Pass Extraction Strategy:
+	• Pass 1 (full_frame_detections): Full-frame OCR capturing digital slides, tables, charts, and straight labels.
+	• Pass 2 (zoomed_region_detections): Detects dense/angled candidate regions, computes dominant tilt angle theta via cv2.minAreaRect, applies a 2x3 Affine Rotation Matrix M around region center (c_x, c_y) to deskew tilted text horizontally, zooms in, and re-runs OCR:
+M = [[cos(theta), sin(theta), (1 - cos(theta))*c_x - sin(theta)*c_y], [-sin(theta), cos(theta), sin(theta)*c_x + (1 - cos(theta))*c_y]]
+(In our benchmark: deskewed the Augmentin box tilted at -17.53° to -22.38° and recovered gsk at 0.9957 confidence and Apollo Hospitals at 0.9622).
+
+Stage 4: Temporal Consolidation (pipeline.py)
+
+• Logic: Compares extracted text of adjacent scanned keyframes using lexical Jaccard similarity:
+J(W_k, W_{k+1}) = |W_k ∩ W_{k+1}| / |W_k ∪ W_{k+1}|
+When consecutive keyframes represent the same visual scene, merges them by extending end_timestamp and retaining detections from the frame with the higher Laplacian sharpness score.
+• Output: 24 scanned keyframes -> 16 final unique visual events.
+
+Stage 5: Structured JSON Serialization (output/visual_evidence.json)
+
+• Schema: Saves video_name, fps, duration_seconds, total_extracted_frames, adaptive_deduplication_stats, scene_keyframes_scanned, final_unique_visual_events, and visual_timeline[] (each segment containing segment_id, start_timestamp, end_timestamp, keyframe_index, keyframe_file, sharpness, full_frame_detections, zoomed_region_detections, and combined_visual_text).
+
+WHAT WE EXPERIMENTED WITH, WHAT FAILED, WHAT WE LEARNED & WHY THIS IS OPTIMAL
+
+1. Aggressive Fixed Deduplication vs. Conservative Adaptive Deduplication:
+	• What happened: Aggressive fixed cutoffs dropped subtle table number edits and short product holds.
+• Lesson & Why Best: In video intelligence, missing a visual number is irreversible, whereas keeping a few extra segments (16 segments across 9 scenes) is completely safe because downstream LLMs merge identical context effortlessly. Conservative adaptive cutoffs achieved 100% visual recall.
+2. Full-Frame OCR Alone vs. Full + Zoomed/Deskewed Dual-Pass:
+	• What happened: Full-frame OCR read digital slides well, but tilted handheld packaging (-22°) and small logos/graduations lost accuracy.
+	• Lesson & Why Best: Pairing full-frame OCR with affine-deskewed region zooming captured 100% of both structured slides/tables/graphs and angled physical objects.
+3. Unconstrained Multi-Script Fallback vs. Verified English Baseline:
+	• What happened: Running regional PaddleOCR models (ta, te, ch, ka) whenever any box dipped slightly below confidence caused non-Latin models to match English letters at 0.9999 vs 0.9995, mislabeling English words as "ta"/"ch" and splitting phrases like "COUGH RELIEF" or altering / slashes.
+	• Lesson & Why Best: Isolating a clean English baseline first delivered 100% "script": "en" consistency and cleaner punctuation across all 16 segments, while keeping PaddleOCR's language registry (self.supported_languages) intact so our next milestone can route non-Latin scripts cleanly using script/Unicode detection and strict confidence margins.
+Using all of the above details, synthesize a clear, authoritative technical explanation and design guide that I can present to my team and use to architect the upcoming multilingual extension.
