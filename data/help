@@ -1,415 +1,175 @@
-VIDEO INTELLIGENCE V3: COMPLETE OCR EXTRACTION, LOSSLESS DEDUPLICATION AND HIGH-QUALITY VISUAL EVIDENCE
-We are developing Video Intelligence V3, a multilingual, product-aware video intelligence pipeline.
+We are developing Video Intelligence V3, using our existing Python, OpenCV and PaddleOCR pipeline.
 
-Our existing pipeline uses Python, OpenCV, PaddleOCR, and already installed project dependencies.
+Current problem: The OCR checkpoint and final evidence contain excessive repeated text, partial words, conflicting recognition alternatives and unnecessary repeated processing.
 
-Do not introduce new libraries, external APIs, cloud services, or additional OCR models. Do not rebuild the existing project. Do not hardcode anything specific to our example video.
+What I want
+Extract once, reuse when unchanged, update when better, and add only genuinely new information.
 
-OUR IMMEDIATE OBJECTIVE
-Our latest ocr_checkpoint.json is approximately 24.5 MB, which is unnecessarily large for a 10-second example video.
+For example, these recognition attempts refer to the same underlying text:
 
-We need to:
+Produktibersicht
+Produktübersicht
+And:
 
-Extract the maximum possible information from video frames.
-Preserve 100% of unique extracted evidence.
-Remove unnecessary duplicate OCR results.
-Reduce checkpoint and final JSON size.
-Preserve multilingual text.
-Correct reading order.
-Preserve tables, graphs, headings and product information.
-Generate a clean, accurate visual_evidence.json.
-Ensure the solution works dynamically on unseen videos.
-Information preservation takes priority over file-size reduction.
+Starkt die nattirliche Hautbarriere
+Stärkt die natürliche Hautbarriere
+stárkt die natürliche Hautbarriere
+The final evidence should contain only one best-supported reading for each distinct visual text occurrence.
 
-1. WHAT OUR LATEST CHECKPOINT SHOWS
-We processed a 10-second example video at 30 FPS.
+If the image evidence supports it, the selected output should be:
 
-The latest checkpoint contains:
+Produktübersicht
+Derméa
+Crème
+Stärkt die natürliche Hautbarriere
+These examples are test cases, not hardcoded replacement rules.
 
-Metric	Current result
-Checkpoint size	Approximately 24.5 MB
-Frames represented	17
-Full-frame OCR detections	1,170
-Zoomed OCR detections	1,623
-Total detection entries	2,793
-Reconciled entries	1,425
-Merged entries	1,368
-Unresolved entries	1,099
-Unexpectedly lost entries reported	0
-These values describe checkpoint entries, not necessarily unique text regions.
+Required implementation
+1. Create canonical OCR evidence
 
-The current audit reports zero unexpected loss, but this does not prove that every visible text region was detected.
+Each unique text region must have one canonical record containing:
 
-Our task is to reduce redundant data without deleting any unique information.
+Selected text
+Language and script
+Source frame references
+Timestamps
+Bounding boxes
+Confidence or uncertainty
+Alternative recognition references
+Do not create a new canonical record every time another frame shows the same text.
 
-2. WHAT WE HAVE ACHIEVED
-Our pipeline already supports:
+2. Implement intelligent deduplication
 
-30 FPS frame extraction.
-Scene detection and keyframe selection.
-Adaptive deduplication.
-Multilingual OCR.
-Full-frame OCR.
-Zoomed-region OCR.
-Language-specific recognition.
-OCR reconciliation.
-Structured regions.
-Reading-order blocks.
-Table extraction.
-Graph extraction.
-Information-loss auditing.
-JSON evidence generation.
-Preserve all working functionality.
+Compare OCR detections using:
 
-3. CURRENT PROBLEMS
-Problem A: Excessive duplicate OCR
-
-The Japanese menu contains repeated and fragmented text such as:
-
-Classic | Classic soy sauce ramen. | c soy s | ramen
-
-The same text may appear in:
-
-Full-frame detections.
-Zoomed detections.
-Recognition alternatives.
-Reconciled detections.
-Multiple nearby frames.
-Combined visual text.
-We must prevent unnecessary repetition.
-
-Problem B: Large checkpoint size
-
-The current checkpoint stores overlapping OCR results across 17 frames.
-
-Investigate:
-
-Repeated detection objects.
-Repeated bounding boxes.
-Repeated recognition alternatives.
-Redundant metadata.
-Duplicate text across frames.
-Repeated structured evidence.
-Unnecessarily verbose JSON.
-Do not assume that all repeated text is redundant.
-
-Problem C: Incomplete information extraction
-
-Some small text, packaging details, medical instructions and graph labels remain incomplete.
-
-Do not remove uncertain evidence simply to reduce output size.
-
-Problem D: Incorrect structure
-
-Current problems include:
-
-Incorrect table-cell relationships.
-Incomplete graph data.
-Mixed reading order.
-Duplicate text fragments.
-Incorrect heading associations.
-Problem E: Multilingual recognition
-
-Some characters remain incorrect, especially in Russian, Arabic, Korean, Chinese, French and German.
-
-For this iteration, prioritize extraction completeness over minor character corrections.
-
-4. REQUIRED SOLUTION: LOSSLESS EVIDENCE DEDUPLICATION
-Implement dynamic, evidence-aware deduplication.
-
-Do not deduplicate based only on identical text.
-
-Two different locations may legitimately contain the same word or number.
-
-For example, 100 mg may appear in multiple medical instructions and must not be merged incorrectly.
-
-Use:
-
-Source-frame identity.
-Bounding-box overlap.
-Spatial proximity.
-OCR text similarity.
+Spatial overlap within frames.
+Visual-region identity across frames.
+Text similarity.
 Script compatibility.
-Recognition alternatives.
-Temporal relationships.
-Visual-region identity.
-Distinguish between:
+Temporal continuity.
+Recognition confidence.
+Image quality.
+Use a combination of these signals, not text similarity alone.
 
-Duplicate recognition of the same text region.
-The same information repeated across frames.
-Identical text appearing in different locations.
-Complementary information from different frames.
-Different OCR interpretations of the same region.
-Expected behavior
-For each unique visual text region:
+Never merge different text regions merely because they contain the same words.
 
-Create one canonical evidence record.
-Preserve the best-supported recognized text.
-Retain alternative readings when necessary.
-Preserve source-frame references.
-Preserve original bounding boxes.
-Preserve uncertainty.
-Avoid repeating the entire OCR object.
-Do not discard meaningful differences between recognition attempts.
+For example, two different menu rows may both contain Wheat. Both associations must survive.
 
-5. REDUCE CHECKPOINT SIZE WITHOUT LOSING INFORMATION
-Inspect the existing checkpoint serialization logic.
+3. Avoid unnecessary repeated OCR
 
-Implement compact evidence storage using existing Python capabilities.
+Before processing a new frame:
 
-Recommended structure:
+Check whether its visual regions match previously processed regions.
+Reuse existing OCR evidence for unchanged regions.
+Reprocess when text changes, visibility improves, the viewing angle changes meaningfully, or recognition remains uncertain.
+Preserve new information from previously unseen product surfaces.
+Do not assume that an unchanged scene means all its text is already captured.
 
-Canonical detection records
+4. Select the best-supported reading
 
-Unique detection ID.
-Text.
-Language/script.
-Confidence.
-Bounding box.
-Source-frame references.
-Recognition alternatives.
-Validation status.
-Frame references
+For multiple OCR interpretations of the same region:
 
-Frame ID.
-Timestamp.
-Referenced detection IDs.
-Structured evidence
+Prefer complete readings over overlapping fragments when visually supported.
+Check language and script compatibility.
+Consider confidence and image quality.
+Preserve accents and Unicode characters.
+Retain uncertain alternatives outside the clean final text.
+Do not blindly select the highest-confidence result.
 
-Region IDs.
-Detection references.
-Reading-order indices.
-Table relationships.
-Graph relationships.
-Avoid storing the same complete detection object in multiple places.
+Do not invent missing characters.
 
-Instead, reference canonical detection IDs.
+5. Eliminate duplicate presentation
 
-For example, full-frame OCR, zoom OCR and structured regions should reference the same canonical evidence where they describe the same visual text.
+The final combined_visual_text must be generated from canonical evidence only.
 
-Keep raw recognition alternatives available without repeating identical copies.
+Current example:
 
-File-size requirements
-Reduce unnecessary JSON duplication.
-Avoid repeating metadata.
-Avoid storing redundant text fragments.
-Use compact serialization where appropriate.
-Preserve Unicode characters.
-Preserve source traceability.
-Maintain backward compatibility where practical.
-Do not set an arbitrary file-size limit that causes information loss.
+Special Shoyu Ramen | Special | Shoyu | Ramen
 
-Report the actual size reduction after implementation.
+Expected:
 
-6. FIX FINAL VISUAL EVIDENCE GENERATION
-Our final visual_evidence.json must be clean, readable and structured.
+Special Shoyu Ramen
 
-It should not contain hundreds of repeated fragments in combined_visual_text.
+Current example:
 
-Required organization:
+東京ラーメン堂 | 東京ラーメン堂 | 東京ラーメン堂
 
-Video → Scene → Frame references → Visual regions → Structured evidence
+Expected:
 
-Each visual region must preserve:
+東京ラーメン堂
 
-Region type.
-Original text.
-Validated text when available.
-Language.
-Reading order.
-Source detection references.
-Bounding box.
-Confidence or uncertainty.
-Separate:
+Only consolidate detections when they represent the same actual text occurrence.
 
-Headings.
-Paragraphs.
-Product packaging.
-Subtitles.
-Tables.
-Graphs.
-Background text.
-The final JSON should prioritize unique information, not repeated OCR attempts.
+6. Preserve 100% of unique information
 
-Keep detailed raw evidence in the checkpoint or a separate traceable evidence store when necessary.
+Never delete:
 
-7. FIX TABLES AND GRAPHS
-Use existing structural extraction modules.
+Unique text.
+New product information.
+Distinct table-cell values.
+Distinct chart labels.
+New subtitles.
+Different text appearing in separate locations.
+Unresolved information without a source reference.
+Repeated OCR attempts can be represented by references instead of duplicating full objects.
 
-For tables:
+7. Produce clean visual_evidence.json
 
-Detect actual boundaries.
-Preserve headers.
-Preserve rows and columns.
-Associate values correctly.
-Retain individual cells when reconstruction is uncertain.
-For graphs:
+Organize information as:
 
-Preserve chart titles.
-Preserve chart types.
-Preserve axes.
-Preserve legends.
-Preserve categories.
-Preserve numerical values.
-Preserve label-value relationships.
-Do not invent missing data.
+Video → Scene → Visual region → Unique text → Structured relationships
 
-Do not hardcode chart categories or expected values.
+Preserve:
 
-8. PRESERVE READING ORDER
-Improve existing reading-order logic.
-
-Separate independent panels.
-Associate headings with their content.
-Preserve paragraph sequence.
-Handle multiple columns.
-Support RTL and LTR scripts.
-Preserve mixed-language content.
-Keep tables and graphs separate from ordinary paragraphs.
-Do not globally sort all detections by Y-coordinate.
-
-9. STRICTLY NO HARDCODING
-Inspect the current V3 implementation for:
-
-Hardcoded product names.
-Hardcoded expected OCR strings.
-Hardcoded corrections.
-Hardcoded frame numbers.
-Hardcoded coordinates.
-Hardcoded table positions.
-Hardcoded graph values.
-Benchmark-specific rules.
-Remove inappropriate content-specific hardcoding.
-
-Use dynamic detection, spatial relationships, OCR evidence and configurable processing parameters.
-
-Legitimate model configuration and test fixtures may remain.
-
-The five reference images are only for validation.
-
-10. INFORMATION-LOSS VALIDATION
-After deduplication, every original detection must have a traceable outcome.
-
-Allowed outcomes:
-
-Retained as canonical evidence.
-Merged into canonical evidence.
-Preserved as an alternative.
-Marked unresolved.
-Any unexplained disappearance must fail validation.
-
-Measure separately:
-
-A. Evidence retention
-
-How many detected regions remain traceable after processing?
-
-B. Visible information recall
-
-How many meaningful regions visible in the original frames were actually detected?
-
-These are different metrics.
-
-Do not claim 100% information extraction simply because the internal audit reports zero unexpected losses.
-
-11. REQUIRED OUTPUTS
-Generate:
-
-1. Optimized ocr_checkpoint.json
-
-Reduced redundant data.
-Canonical OCR evidence.
-Recognition alternatives.
-Frame references.
-Uncertainty records.
-Information-loss audit.
-2. High-quality visual_evidence.json
-
-Unique visual information.
+Headings and paragraphs.
 Correct reading order.
-Structured headings and paragraphs.
-Product information.
-Tables.
-Graphs.
-Multilingual text.
-Source references.
-Unresolved information.
-3. Quality report
+Product packaging.
+Tables and cells.
+Graph labels and values.
+Original multilingual characters.
+Source-frame references.
+Unresolved evidence.
+The final JSON should be concise, structured and readable.
 
+Keep detailed OCR attempts in the checkpoint, preferably through compact canonical records and references.
+
+8. No hardcoding or new dependencies
+
+Do not hardcode product names, expected words or correction dictionaries based on our examples.
+Do not hardcode frame numbers or image coordinates.
+Do not add third-party libraries, external services or models.
+Use existing project dependencies.
+Preserve working functionality.
+Inspect actual V3 code before making changes.
+Provide exact filenames and complete replacement code.
+Do not execute anything. I will run it myself in VS Code.
+9. Validate the result
+
+Compare the new output against:
+
+The original frames.
+The previous checkpoint.
+The previous visual_evidence.json.
 Report:
 
-Metric	Required comparison
-Checkpoint size	Before vs after
-Total OCR entries	Before vs after
-Unique evidence records	Before vs after
-Duplicate records	Removed or consolidated
-Retained information	Verified
-Unresolved information	Preserved
-Reading order	Validated
-Tables	Validated
-Graphs	Validated
-Character accuracy	No unexplained regression
-12. IMPLEMENTATION INSTRUCTIONS
-Inspect the actual V3 source code before modifying anything.
+Unique text regions identified.
+Duplicate OCR attempts consolidated.
+Repeated OCR operations avoided.
+New information recovered.
+Unresolved information preserved.
+Any unique information lost.
+Checkpoint size before and after.
+Final JSON size before and after.
+Do not declare success solely because the file became smaller.
 
-Identify the modules responsible for:
+Final goal
+Build a production-grade, multilingual, product-aware Video Intelligence V3 pipeline that extracts the maximum possible meaningful information, avoids redundant OCR processing, preserves every unique piece of evidence, and produces a clean, accurate, correctly ordered visual_evidence.json.
 
-OCR result storage.
-OCR reconciliation.
-Deduplication.
-Evidence merging.
-Checkpoint serialization.
-Structured evidence generation.
-Final JSON generation.
-Implement the necessary changes as one coordinated improvement.
+Target: 100% verified information recall with zero avoidable loss, not 100% retention of duplicate OCR strings.
 
-Do not introduce new dependencies.
+The key strategy
+Detect → Match existing evidence → Reuse or improve → Add only new information → Generate clean output.
 
-Do not change working OCR models unnecessarily.
+One crucial distinction: the same information can be reused, but a new visual occurrence or changed context must still be preserved. That is how we reduce duplication without sacrificing information.
 
-Do not delete uncertain evidence.
-
-Do not hardcode benchmark content.
-
-Provide exact filenames, functions and complete replacement code.
-
-Do not execute code or open a console. I will run the implementation myself in VS Code.
-
-After I share the new output, compare it with the previous checkpoint and original frames.
-
-FINAL GOAL
-Build Video Intelligence V3 into a production-grade multilingual visual evidence extraction system that:
-
-Extracts the maximum possible meaningful information from video frames.
-Targets 100% information recall and zero avoidable information loss.
-Removes unnecessary duplicate OCR data.
-Produces compact, efficient checkpoint files.
-Generates clean, structured visual_evidence.json.
-Preserves original international-language text.
-Maintains correct reading order.
-Preserves tables, graphs, products and visual context.
-Retains uncertainty and source traceability.
-Works on unseen videos without content-specific hardcoding.
-Uses only existing project libraries and models.
-Produces the highest-quality evidence achievable with the current architecture.
-Never sacrifice unique information just to reduce file size.
-
-MOST IMPORTANT INSTRUCTION
-First extract everything possible. Then preserve every unique piece of information. Then remove redundant representations. Finally, organize the evidence into a clean, accurate, structured output.
-
-Do not optimize for smaller JSON at the expense of completeness.
-
-Do not claim production readiness until the system passes regression tests on the five reference scenes and additional unseen videos.
-
-Recommended strategy
-Bro, the most important distinction is:
-
-Remove duplicate storage, not duplicate meaning.
-
-For example:
-
-Ten OCR attempts recognizing the same menu label can become one canonical record with ten source references.
-Two different menu items with the same price must remain separate.
-Two frames revealing different sides of a product must preserve both sets of information.
-Conflicting OCR readings must remain traceable until resolved.
-This approach gives us the best chance of producing a smaller checkpoint and cleaner visual_evidence.json without losing information.
+This prompt focuses V3 on canonical evidence, intelligent OCR reuse and clean final output rather than simply collecting more recognition attempts.
