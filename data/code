@@ -1,0 +1,3976 @@
+
+# Location: preprocessing/frame_selector.py
+# Filename: frame_selector.py
+
+import cv2
+import numpy as np
+from pathlib import Path
+
+
+class FrameSelector:
+    """
+    Adaptive visual frame selector.
+
+    Groups visually similar consecutive frames, but preserves multiple
+    representative frames from each group instead of retaining only
+    the single sharpest frame.
+
+    Selected frames include:
+      - First frame in each group
+      - Sharpest frame in each group
+      - Last frame in each group
+      - Frames containing significant adjacent visual changes
+
+    Existing public interface:
+        select_keyframes(frames_dir, quality_metadata, max_span_sec=2.0)
+
+    Return format remains:
+        selected_segments, statistics
+    """
+
+    def _extract_signatures(self, gray_frame):
+        small = cv2.resize(
+            gray_frame,
+            (32, 32),
+            interpolation=cv2.INTER_AREA
+        )
+
+        dct = cv2.dct(np.float32(small))
+        dct_low = dct[:8, :8]
+
+        median_val = float(
+            np.median(dct_low.flatten()[1:])
+        )
+
+        phash = (dct_low > median_val).flatten()
+
+        h, w = gray_frame.shape[:2]
+        norm_side = 320.0
+
+        scale = min(
+            1.0,
+            norm_side / float(max(h, w, 1))
+        )
+
+        edge_small = (
+            cv2.resize(
+                gray_frame,
+                None,
+                fx=scale,
+                fy=scale,
+                interpolation=cv2.INTER_AREA
+            )
+            if scale < 1.0
+            else gray_frame
+        )
+
+        otsu_thresh, _ = cv2.threshold(
+            edge_small,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+
+        edges = cv2.Canny(
+            edge_small,
+            0.5 * otsu_thresh,
+            otsu_thresh
+        )
+
+        return phash, edges
+
+    def _compute_change_score(self, sig_curr, sig_anchor):
+        phash_curr, edges_curr = sig_curr
+        phash_anc, edges_anc = sig_anchor
+
+        global_dist = int(
+            np.count_nonzero(
+                phash_curr != phash_anc
+            )
+        )
+
+        if edges_curr.shape != edges_anc.shape:
+            edges_anc = cv2.resize(
+                edges_anc,
+                (edges_curr.shape[1], edges_curr.shape[0]),
+                interpolation=cv2.INTER_NEAREST
+            )
+
+        edge_xor = cv2.bitwise_xor(
+            edges_curr,
+            edges_anc
+        )
+
+        local_edge_shift = (
+            float(np.count_nonzero(edge_xor))
+            / float(max(edge_xor.size, 1))
+        )
+
+        return global_dist, local_edge_shift
+
+    def _calculate_adaptive_cutoffs(self, global_dists, local_shifts):
+        if not global_dists:
+            return 1.0, 0.005
+
+        g_arr = np.asarray(
+            global_dists,
+            dtype=np.float64
+        )
+
+        g_med = float(np.median(g_arr))
+
+        g_sigma = 1.4826 * float(
+            np.median(
+                np.abs(g_arr - g_med)
+            )
+        )
+
+        global_cutoff = max(
+            1.0,
+            g_med + 2.5 * g_sigma
+        )
+
+        l_arr = np.asarray(
+            local_shifts,
+            dtype=np.float64
+        )
+
+        l_med = float(np.median(l_arr))
+
+        l_sigma = 1.4826 * float(
+            np.median(
+                np.abs(l_arr - l_med)
+            )
+        )
+
+        local_cutoff = max(
+            0.005,
+            l_med + 2.5 * l_sigma
+        )
+
+        return global_cutoff, local_cutoff
+
+    def _select_group_frames(
+        self,
+        group,
+        group_signatures,
+        global_cutoff,
+        local_cutoff
+    ):
+        """
+        Select representative frames without discarding all temporal
+        evidence from a visually similar group.
+        """
+
+        if not group:
+            return []
+
+        selected_indices = {}
+
+        def add_candidate(index, reason):
+            if index not in selected_indices:
+                selected_indices[index] = reason
+            elif reason not in selected_indices[index]:
+                selected_indices[index] += "; " + reason
+
+        # Preserve the beginning and end of the visual group.
+        add_candidate(
+            0,
+            "first_frame"
+        )
+
+        if len(group) > 1:
+            add_candidate(
+                len(group) - 1,
+                "last_frame"
+            )
+
+        # Preserve the sharpest frame.
+        sharpest_index = max(
+            range(len(group)),
+            key=lambda i: float(
+                group[i].get("sharpness", 0.0)
+            )
+        )
+
+        add_candidate(
+            sharpest_index,
+            "sharpest_frame"
+        )
+
+        # Detect meaningful changes between adjacent frames.
+        # This can preserve short-lived visual changes that may be
+        # hidden when only the sharpest frame is retained.
+        for i in range(1, len(group)):
+            global_change, local_change = self._compute_change_score(
+                group_signatures[i],
+                group_signatures[i - 1]
+            )
+
+            if (
+                global_change > global_cutoff
+                or local_change > local_cutoff
+            ):
+                add_candidate(
+                    i,
+                    "adjacent_visual_change"
+                )
+
+        return [
+            {
+                "frame_position": index,
+                "frame": group[index],
+                "selection_reason": reason
+            }
+            for index, reason in sorted(
+                selected_indices.items()
+            )
+        ]
+
+    def select_keyframes(
+        self,
+        frames_dir,
+        quality_metadata,
+        max_span_sec=2.0
+    ):
+        frames = quality_metadata.get(
+            "frames",
+            []
+        )
+
+        if not frames:
+            return [], {}
+
+        frames_path = Path(frames_dir)
+
+        signatures = []
+        valid_frames = []
+
+        # ---------------------------------------------------------
+        # 1. Load frames and calculate visual signatures.
+        # ---------------------------------------------------------
+
+        for item in frames:
+            file_name = item.get("file_name")
+
+            if not file_name:
+                continue
+
+            image_path = frames_path / file_name
+
+            img = cv2.imread(
+                str(image_path),
+                cv2.IMREAD_GRAYSCALE
+            )
+
+            if img is None:
+                continue
+
+            signatures.append(
+                self._extract_signatures(img)
+            )
+
+            valid_frames.append(item)
+
+        if not valid_frames:
+            return [], {
+                "error": "No readable frames were available."
+            }
+
+        # ---------------------------------------------------------
+        # 2. Calculate consecutive-frame visual changes.
+        # ---------------------------------------------------------
+
+        global_dists = []
+        local_shifts = []
+
+        for i in range(1, len(signatures)):
+            global_dist, local_shift = self._compute_change_score(
+                signatures[i],
+                signatures[i - 1]
+            )
+
+            global_dists.append(global_dist)
+            local_shifts.append(local_shift)
+
+        global_cutoff, local_cutoff = (
+            self._calculate_adaptive_cutoffs(
+                global_dists,
+                local_shifts
+            )
+        )
+
+        # ---------------------------------------------------------
+        # 3. Group consecutive visually similar frames.
+        # ---------------------------------------------------------
+
+        groups = []
+
+        current_group = [valid_frames[0]]
+        current_signatures = [signatures[0]]
+
+        anchor_signature = signatures[0]
+
+        for i in range(1, len(valid_frames)):
+            global_change, local_change = (
+                self._compute_change_score(
+                    signatures[i],
+                    anchor_signature
+                )
+            )
+
+            current_timestamp = float(
+                valid_frames[i].get("timestamp", 0.0)
+            )
+
+            group_start_timestamp = float(
+                current_group[0].get("timestamp", 0.0)
+            )
+
+            span_duration = (
+                current_timestamp - group_start_timestamp
+            )
+
+            same_visual_group = (
+                global_change <= global_cutoff
+                and local_change <= local_cutoff
+                and span_duration <= max_span_sec
+            )
+
+            if same_visual_group:
+                current_group.append(
+                    valid_frames[i]
+                )
+
+                current_signatures.append(
+                    signatures[i]
+                )
+
+            else:
+                groups.append(
+                    (
+                        current_group,
+                        current_signatures
+                    )
+                )
+
+                current_group = [
+                    valid_frames[i]
+                ]
+
+                current_signatures = [
+                    signatures[i]
+                ]
+
+                anchor_signature = signatures[i]
+
+        if current_group:
+            groups.append(
+                (
+                    current_group,
+                    current_signatures
+                )
+            )
+
+        # ---------------------------------------------------------
+        # 4. Preserve multiple representative frames per group.
+        # ---------------------------------------------------------
+
+        selected = []
+
+        total_selected = 0
+        total_group_frames = 0
+
+        for group_id, (
+            group,
+            group_signatures
+        ) in enumerate(groups):
+
+            candidates = self._select_group_frames(
+                group,
+                group_signatures,
+                global_cutoff,
+                local_cutoff
+            )
+
+            total_group_frames += len(group)
+
+            group_start = group[0]
+            group_end = group[-1]
+
+            for candidate in candidates:
+                frame = candidate["frame"]
+
+                timestamp = float(
+                    frame.get("timestamp", 0.0)
+                )
+
+                selected.append({
+                    "segment_id": len(selected),
+
+                    # Each OCR candidate represents its own
+                    # actual frame and timestamp.
+                    "start_frame": frame["frame_index"],
+                    "end_frame": frame["frame_index"],
+
+                    "start_timestamp": timestamp,
+                    "end_timestamp": timestamp,
+
+                    "keyframe_index": frame["frame_index"],
+                    "keyframe_file": frame["file_name"],
+
+                    "sharpness": float(
+                        frame.get("sharpness", 0.0)
+                    ),
+
+                    # Additional provenance information.
+                    "selection_reason": (
+                        candidate["selection_reason"]
+                    ),
+
+                    "source_group_id": group_id,
+
+                    "source_group_start_frame": (
+                        group_start["frame_index"]
+                    ),
+
+                    "source_group_end_frame": (
+                        group_end["frame_index"]
+                    ),
+
+                    "source_group_start_timestamp": (
+                        group_start["timestamp"]
+                    ),
+
+                    "source_group_end_timestamp": (
+                        group_end["timestamp"]
+                    ),
+
+                    "source_group_frame_count": len(group)
+                })
+
+                total_selected += 1
+
+        # ---------------------------------------------------------
+        # 5. Return compatible statistics.
+        # ---------------------------------------------------------
+
+        stats = {
+            "global_phash_cutoff": round(
+                global_cutoff,
+                2
+            ),
+
+            "local_edge_shift_cutoff": round(
+                local_cutoff,
+                5
+            ),
+
+            "max_span_sec": max_span_sec,
+
+            "original_frame_count": len(valid_frames),
+
+            "visual_group_count": len(groups),
+
+            "selected_keyframe_count": total_selected,
+
+            "frames_preserved_from_groups": total_group_frames,
+
+            "selection_strategy": (
+                "first_sharpest_last_and_visual_changes"
+            )
+        }
+
+        return selected, stats
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Location: ocr/paddleocr_processor.py
+# Filename: paddleocr_processor.py
+
+import logging
+import inspect
+import re
+import unicodedata
+
+from collections import Counter
+from typing import List, Dict, Any, Tuple, Optional
+
+import cv2
+import numpy as np
+
+from config import USE_GPU, OCR_PRIMARY_LANG
+
+
+logger = logging.getLogger(__name__)
+
+
+# PaddleOCR detection, recognition, classification and layout packs
+# are excluded from the recognition-language discovery list.
+EXCLUDED_PACKS = {
+    "devanagari", "ta", "te", "ka", "kn", "hi", "mr", "ne", "sa",
+    "det", "rec", "cls", "ml", "structure", "table", "layout",
+    "kie", "ser", "re",
+}
+
+
+SCRIPT_TO_PACKS = {
+    "latin": ["latin", "en", "german", "fr"],
+    "cyrillic": ["cyrillic"],
+    "arabic": ["arabic"],
+    "hangul": ["korean"],
+    "kana": ["japan"],
+    "cjk": ["ch", "japan", "chinese_cht"],
+    "devanagari": ["devanagari"],
+    "tamil": ["ta"],
+    "telugu": ["te"],
+    "kannada": ["ka", "kn"],
+}
+
+
+def _patch_paddle_logging() -> None:
+    logging.getLogger("ppocr").setLevel(logging.ERROR)
+
+
+def _discover_packs() -> List[str]:
+    """
+    Discover recognition language packs supported by the installed
+    PaddleOCR package.
+
+    This uses the installed PaddleOCR package rather than assuming
+    that every language pack is available.
+    """
+
+    preferred = [
+        "en",
+        "latin",
+        "german",
+        "fr",
+        "ch",
+        "japan",
+        "korean",
+        "arabic",
+        "cyrillic",
+        "chinese_cht",
+        "devanagari",
+        "ta",
+        "te",
+        "ka",
+        "kn",
+    ]
+
+    try:
+        import paddleocr.paddleocr as pocr_mod
+
+        src = inspect.getsource(pocr_mod)
+
+        matches = set(
+            re.findall(
+                r"['\"]([a-z_]{2,20})['\"]\s*:\s*\{",
+                src
+            )
+        )
+
+        ordered = [
+            pack
+            for pack in preferred
+            if pack in matches and pack not in EXCLUDED_PACKS
+        ]
+
+        for pack in sorted(matches):
+            if (
+                pack not in EXCLUDED_PACKS
+                and pack not in ordered
+            ):
+                ordered.append(pack)
+
+        if ordered:
+            return ordered
+
+    except Exception as exc:
+        logger.warning(
+            "Could not dynamically discover PaddleOCR language packs: %s",
+            exc
+        )
+
+    return preferred
+
+
+def _normalize(text: str) -> str:
+    """
+    Apply Unicode NFC normalization and normalize whitespace.
+
+    Do not translate, transliterate, spell-correct or reorder text.
+    """
+
+    if not text:
+        return ""
+
+    return re.sub(
+        r"\s+",
+        " ",
+        unicodedata.normalize("NFC", str(text))
+    ).strip()
+
+
+def _detect_script(text: str) -> str:
+    """
+    Identify the dominant Unicode writing script.
+
+    Mixed-script text is retained as text. The returned script is
+    the dominant alphabetic script, not a language identification.
+    """
+
+    if not text:
+        return "unknown"
+
+    counts = Counter()
+
+    for ch in text:
+        if not ch.isalpha():
+            continue
+
+        name = unicodedata.name(ch, "")
+
+        if not name:
+            continue
+
+        if "HIRAGANA" in name or "KATAKANA" in name:
+            counts["kana"] += 1
+
+        elif "CJK" in name or "IDEOGRAPH" in name:
+            counts["cjk"] += 1
+
+        elif "HANGUL" in name:
+            counts["hangul"] += 1
+
+        elif "ARABIC" in name:
+            counts["arabic"] += 1
+
+        elif "CYRILLIC" in name:
+            counts["cyrillic"] += 1
+
+        elif "DEVANAGARI" in name:
+            counts["devanagari"] += 1
+
+        elif "TAMIL" in name:
+            counts["tamil"] += 1
+
+        elif "TELUGU" in name:
+            counts["telugu"] += 1
+
+        elif "KANNADA" in name:
+            counts["kannada"] += 1
+
+        elif "LATIN" in name:
+            counts["latin"] += 1
+
+        else:
+            counts[name.split()[0].lower()] += 1
+
+    if counts:
+        return counts.most_common(1)[0][0]
+
+    if any(ch.isdigit() for ch in text):
+        return "numeric_symbol"
+
+    return "unknown"
+
+
+def _restore_rtl_order(text: str) -> str:
+    """
+    Preserve OCR-returned character order.
+
+    Reversing Arabic or mixed RTL/LTR strings can corrupt numbers,
+    punctuation, product codes and bilingual text. Unicode bidi
+    ordering should not be guessed by reversing the OCR output.
+    """
+
+    return _normalize(text)
+
+
+def _has_unicode_diacritic(text: str) -> bool:
+    return any(
+        ch.isalpha() and bool(unicodedata.decomposition(ch))
+        for ch in text
+    )
+
+
+def _has_decimal_separator(text: str) -> bool:
+    return bool(
+        re.search(r"\d[.,]\d", text or "")
+    )
+
+
+def _crop_polygon_upright(
+    image: np.ndarray,
+    bbox: List[List[float]],
+    pad_y: int = 8,
+) -> Optional[np.ndarray]:
+
+    if image is None or image.size == 0 or len(bbox) != 4:
+        return None
+
+    pts = np.array(
+        bbox,
+        dtype=np.float32
+    )
+
+    w_top = np.linalg.norm(pts[1] - pts[0])
+    w_bot = np.linalg.norm(pts[2] - pts[3])
+
+    h_left = np.linalg.norm(pts[3] - pts[0])
+    h_right = np.linalg.norm(pts[2] - pts[1])
+
+    box_h = max(h_left, h_right)
+
+    pad_x = max(
+        12,
+        int(round(box_h * 0.30))
+    )
+
+    dst_w = int(round(max(w_top, w_bot))) + (pad_x * 2)
+    dst_h = int(round(box_h)) + (pad_y * 2)
+
+    if dst_w < 8 or dst_h < 8:
+        return None
+
+    dst_pts = np.array(
+        [
+            [pad_x, pad_y],
+            [dst_w - 1 - pad_x, pad_y],
+            [dst_w - 1 - pad_x, dst_h - 1 - pad_y],
+            [pad_x, dst_h - 1 - pad_y],
+        ],
+        dtype=np.float32,
+    )
+
+    try:
+        matrix = cv2.getPerspectiveTransform(
+            pts,
+            dst_pts
+        )
+
+        crop = cv2.warpPerspective(
+            image,
+            matrix,
+            (dst_w, dst_h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+
+        if crop.shape[0] > crop.shape[1] * 1.6:
+            crop = cv2.rotate(
+                crop,
+                cv2.ROTATE_90_COUNTERCLOCKWISE
+            )
+
+        return crop
+
+    except cv2.error:
+        return None
+
+
+class PaddleOCRProcessor:
+    """
+    Multilingual OCR processor with evidence preservation.
+
+    Public interface retained:
+        PaddleOCRProcessor(...)
+        extract_text(image)
+
+    Each returned detection contains:
+        bbox_poly
+        text
+        raw_text
+        confidence
+        lang_pack
+        script
+        alternatives
+
+    Additional recognition candidates are preserved for auditing.
+    """
+
+    def __init__(
+        self,
+        primary_lang: str = OCR_PRIMARY_LANG,
+        use_gpu: bool = USE_GPU,
+        max_side: int = 2560,
+    ):
+
+        _patch_paddle_logging()
+
+        self.primary_lang = primary_lang
+        self.use_gpu = use_gpu
+        self.max_side = max_side
+
+        self.native_det_limit = 960
+
+        self.secondary_langs = [
+            pack
+            for pack in _discover_packs()
+            if pack != self.primary_lang
+        ]
+
+        self._engines: Dict[str, Any] = {}
+
+        self._get_engine(self.primary_lang)
+
+    # ---------------------------------------------------------
+    # PaddleOCR engine management
+    # ---------------------------------------------------------
+
+    def _get_engine(self, lang: str) -> Optional[Any]:
+
+        if lang in self._engines:
+            return self._engines[lang]
+
+        try:
+            from paddleocr import PaddleOCR
+
+            engine = PaddleOCR(
+                use_angle_cls=True,
+                lang=lang,
+                use_gpu=self.use_gpu,
+                show_log=False,
+            )
+
+            self._engines[lang] = engine
+
+            logger.info(
+                "Loaded PaddleOCR language pack: %s",
+                lang
+            )
+
+            return engine
+
+        except Exception as exc:
+
+            logger.warning(
+                "Failed to load PaddleOCR pack '%s': %s",
+                lang,
+                exc
+            )
+
+            self._engines[lang] = None
+
+            return None
+
+    # ---------------------------------------------------------
+    # Image preprocessing
+    # ---------------------------------------------------------
+
+    def _resize_if_needed(
+        self,
+        image: np.ndarray
+    ) -> Tuple[np.ndarray, float]:
+
+        h, w = image.shape[:2]
+
+        longest = max(h, w)
+
+        if longest <= self.max_side:
+            return image, 1.0
+
+        scale = self.max_side / float(longest)
+
+        resized = cv2.resize(
+            image,
+            (
+                max(1, int(round(w * scale))),
+                max(1, int(round(h * scale))),
+            ),
+            interpolation=cv2.INTER_AREA,
+        )
+
+        return resized, scale
+
+    # ---------------------------------------------------------
+    # Bounding-box geometry
+    # ---------------------------------------------------------
+
+    def _box_iou(
+        self,
+        box_a,
+        box_b
+    ) -> float:
+
+        pa = np.array(box_a, dtype=np.float32)
+        pb = np.array(box_b, dtype=np.float32)
+
+        ax1, ay1 = np.min(pa, axis=0)
+        ax2, ay2 = np.max(pa, axis=0)
+
+        bx1, by1 = np.min(pb, axis=0)
+        bx2, by2 = np.max(pb, axis=0)
+
+        ix1 = max(ax1, bx1)
+        iy1 = max(ay1, by1)
+
+        ix2 = min(ax2, bx2)
+        iy2 = min(ay2, by2)
+
+        inter = (
+            max(0.0, ix2 - ix1)
+            * max(0.0, iy2 - iy1)
+        )
+
+        if inter <= 0.0:
+            return 0.0
+
+        area_a = max(
+            1.0,
+            (ax2 - ax1) * (ay2 - ay1)
+        )
+
+        area_b = max(
+            1.0,
+            (bx2 - bx1) * (by2 - by1)
+        )
+
+        return inter / (
+            area_a + area_b - inter
+        )
+
+    def _box_containment(
+        self,
+        inner_box,
+        outer_box
+    ) -> float:
+
+        pi = np.array(
+            inner_box,
+            dtype=np.float32
+        )
+
+        po = np.array(
+            outer_box,
+            dtype=np.float32
+        )
+
+        ix1, iy1 = np.min(pi, axis=0)
+        ix2, iy2 = np.max(pi, axis=0)
+
+        ox1, oy1 = np.min(po, axis=0)
+        ox2, oy2 = np.max(po, axis=0)
+
+        inter = (
+            max(0.0, min(ix2, ox2) - max(ix1, ox1))
+            * max(0.0, min(iy2, oy2) - max(iy1, oy1))
+        )
+
+        inner_area = max(
+            1.0,
+            (ix2 - ix1) * (iy2 - iy1)
+        )
+
+        return inter / inner_area
+
+    # ---------------------------------------------------------
+    # Recognition with an individual language pack
+    # ---------------------------------------------------------
+
+    def _recognize_with_pack(
+        self,
+        crop: np.ndarray,
+        lang: str
+    ) -> Tuple[str, float]:
+
+        engine = self._get_engine(lang)
+
+        if engine is None:
+            return "", 0.0
+
+        try:
+            result = engine.ocr(
+                crop,
+                det=False,
+                rec=True,
+                cls=False
+            )
+
+            if not result or not result[0]:
+                return "", 0.0
+
+            raw_text, raw_confidence = result[0][0]
+
+            text = _restore_rtl_order(
+                raw_text
+            )
+
+            return text, float(raw_confidence)
+
+        except Exception as exc:
+
+            logger.debug(
+                "Recognition failed for pack %s: %s",
+                lang,
+                exc
+            )
+
+            return "", 0.0
+
+    # ---------------------------------------------------------
+    # Alternative recognition
+    # ---------------------------------------------------------
+
+    def _recognize_crop_with_alternatives(
+        self,
+        crop: np.ndarray,
+        base_text: str,
+        base_conf: float,
+        base_lang: str,
+        active_scripts: set,
+    ) -> Tuple[str, float, str, List[Dict[str, Any]]]:
+
+        base_text = _normalize(base_text)
+
+        best_text = base_text
+        best_conf = float(base_conf)
+        best_lang = base_lang
+
+        best_script = _detect_script(
+            base_text
+        )
+
+        alternatives = []
+
+        if base_text:
+            alternatives.append({
+                "text": base_text,
+                "confidence": round(best_conf, 4),
+                "lang_pack": base_lang,
+                "script": best_script,
+                "source": "base_detection",
+            })
+
+        # Prioritize packs associated with scripts already detected
+        # in this frame. Other installed packs remain candidates.
+        prioritized_packs = []
+
+        for script in sorted(active_scripts):
+
+            for pack in SCRIPT_TO_PACKS.get(script, []):
+
+                if (
+                    pack in self.secondary_langs
+                    and pack not in prioritized_packs
+                ):
+                    prioritized_packs.append(pack)
+
+        for pack in self.secondary_langs:
+
+            if pack not in prioritized_packs:
+                prioritized_packs.append(pack)
+
+        for lang in prioritized_packs:
+
+            if lang == base_lang:
+                continue
+
+            candidate_text, candidate_conf = (
+                self._recognize_with_pack(
+                    crop,
+                    lang
+                )
+            )
+
+            candidate_text = _normalize(
+                candidate_text
+            )
+
+            if not candidate_text:
+                continue
+
+            candidate_script = _detect_script(
+                candidate_text
+            )
+
+            candidate = {
+                "text": candidate_text,
+                "confidence": round(
+                    float(candidate_conf),
+                    4
+                ),
+                "lang_pack": lang,
+                "script": candidate_script,
+                "source": "alternative_recognition",
+            }
+
+            alternatives.append(candidate)
+
+        # Remove exact duplicate readings only. Different readings
+        # are retained even when their confidence is lower.
+        unique_candidates = []
+        seen = set()
+
+        for candidate in alternatives:
+
+            key = (
+                candidate["text"],
+                candidate["lang_pack"]
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            unique_candidates.append(candidate)
+
+        # Select a provisional reading. This is not a declaration
+        # that the highest confidence reading is certainly correct.
+        #
+        # Prefer script agreement with the actual characters and
+        # preserve numbers, decimal separators and diacritics.
+        ranked_candidates = []
+
+        for candidate in unique_candidates:
+
+            text = candidate["text"]
+            confidence = float(
+                candidate["confidence"]
+            )
+
+            script = candidate["script"]
+
+            score = confidence
+
+            if script in active_scripts:
+                score += 0.08
+
+            if (
+                _has_unicode_diacritic(text)
+                and not _has_unicode_diacritic(base_text)
+            ):
+                score += 0.025
+
+            if (
+                _has_decimal_separator(base_text)
+                and not _has_decimal_separator(text)
+            ):
+                score -= 0.15
+
+            if (
+                base_text
+                and any(ch.isdigit() for ch in base_text)
+                and not any(ch.isdigit() for ch in text)
+            ):
+                score -= 0.10
+
+            ranked_candidates.append(
+                (score, candidate)
+            )
+
+        if ranked_candidates:
+
+            ranked_candidates.sort(
+                key=lambda item: item[0],
+                reverse=True
+            )
+
+            winner = ranked_candidates[0][1]
+
+            best_text = winner["text"]
+            best_conf = float(
+                winner["confidence"]
+            )
+
+            best_lang = winner["lang_pack"]
+            best_script = winner["script"]
+
+        # Keep the original base reading and all unique alternatives.
+        # Do not discard candidates just because their confidence
+        # is lower than the provisional winner.
+        output_alternatives = []
+
+        for candidate in unique_candidates:
+
+            if (
+                candidate["text"] == best_text
+                and candidate["lang_pack"] == best_lang
+            ):
+                continue
+
+            output_alternatives.append(
+                candidate
+            )
+
+        output_alternatives.sort(
+            key=lambda item: float(
+                item.get("confidence", 0.0)
+            ),
+            reverse=True
+        )
+
+        return (
+            best_text,
+            best_conf,
+            best_lang,
+            output_alternatives[:8]
+        )
+
+    # ---------------------------------------------------------
+    # Full-frame text detection
+    # ---------------------------------------------------------
+
+    def _run_full_detection(
+        self,
+        proc_img: np.ndarray,
+        lang: str
+    ) -> List[Tuple[Any, str, float, str]]:
+
+        engine = self._get_engine(lang)
+
+        if engine is None:
+            return []
+
+        output = []
+
+        try:
+            result = engine.ocr(
+                proc_img,
+                cls=False
+            )
+
+            if result and result[0]:
+
+                for line in result[0]:
+
+                    if (
+                        not line
+                        or len(line) < 2
+                        or not line[0]
+                        or len(line[0]) != 4
+                    ):
+                        continue
+
+                    raw_text = line[1][0]
+
+                    text = _normalize(
+                        raw_text
+                    )
+
+                    if not text:
+                        continue
+
+                    confidence = float(
+                        line[1][1]
+                    )
+
+                    output.append(
+                        (
+                            line[0],
+                            text,
+                            confidence,
+                            lang
+                        )
+                    )
+
+        except Exception as exc:
+
+            logger.warning(
+                "Full detection failed for pack '%s': %s",
+                lang,
+                exc
+            )
+
+        return output
+
+    # ---------------------------------------------------------
+    # Merge overlapping detections without discarding readings
+    # ---------------------------------------------------------
+
+    def _merge_detection_candidates(
+        self,
+        raw_candidates
+    ):
+
+        merged = []
+
+        for box, text, confidence, lang in raw_candidates:
+
+            matched_index = -1
+            best_iou = 0.0
+
+            for index, existing in enumerate(merged):
+
+                iou = self._box_iou(
+                    box,
+                    existing["bbox_poly"]
+                )
+
+                if iou > best_iou:
+                    best_iou = iou
+                    matched_index = index
+
+            candidate = {
+                "bbox_poly": box,
+                "text": text,
+                "confidence": float(confidence),
+                "lang_pack": lang,
+                "script": _detect_script(text),
+                "source": "full_frame_detection",
+            }
+
+            if matched_index >= 0 and best_iou >= 0.45:
+
+                existing = merged[matched_index]
+
+                existing.setdefault(
+                    "recognition_candidates",
+                    []
+                ).append(candidate)
+
+                # Preserve the geometry and reading with the
+                # stronger confidence as the provisional base.
+                if confidence > existing["confidence"]:
+
+                    old_candidate = {
+                        "bbox_poly": existing["bbox_poly"],
+                        "text": existing["text"],
+                        "confidence": existing["confidence"],
+                        "lang_pack": existing["lang_pack"],
+                        "script": existing["script"],
+                        "source": "previous_detection",
+                    }
+
+                    existing["recognition_candidates"].append(
+                        old_candidate
+                    )
+
+                    existing["bbox_poly"] = box
+                    existing["text"] = text
+                    existing["confidence"] = float(confidence)
+                    existing["lang_pack"] = lang
+                    existing["script"] = _detect_script(text)
+
+            else:
+
+                candidate["recognition_candidates"] = [
+                    dict(candidate)
+                ]
+
+                merged.append(candidate)
+
+        return merged
+
+    # ---------------------------------------------------------
+    # Main public OCR interface
+    # ---------------------------------------------------------
+
+    def extract_text(
+        self,
+        image: np.ndarray
+    ) -> List[Dict[str, Any]]:
+
+        if image is None or image.size == 0:
+            return []
+
+        if self._get_engine(self.primary_lang) is None:
+            return []
+
+        proc_img, scale = self._resize_if_needed(
+            image
+        )
+
+        inverse_scale = 1.0 / scale
+
+        # 1. Run the primary detector and the existing Chinese
+        # detector when it is installed.
+        raw_candidates = []
+
+        detection_languages = [
+            self.primary_lang
+        ]
+
+        if (
+            "ch" in self.secondary_langs
+            and "ch" not in detection_languages
+        ):
+            detection_languages.append("ch")
+
+        for lang in detection_languages:
+
+            raw_candidates.extend(
+                self._run_full_detection(
+                    proc_img,
+                    lang
+                )
+            )
+
+        if not raw_candidates:
+            return []
+
+        # 2. Identify scripts present in the frame.
+        active_scripts = set()
+
+        for _, text, confidence, _ in raw_candidates:
+
+            script = _detect_script(text)
+
+            if (
+                script not in {
+                    "unknown",
+                    "numeric_symbol"
+                }
+                and confidence >= 0.65
+            ):
+                active_scripts.add(script)
+
+        # 3. Run additional native-script detectors where applicable.
+        if max(proc_img.shape[:2]) >= 480:
+
+            extra_detection_languages = []
+
+            for script in sorted(active_scripts):
+
+                for pack in SCRIPT_TO_PACKS.get(script, []):
+
+                    if (
+                        pack in self.secondary_langs
+                        and pack not in detection_languages
+                        and pack not in extra_detection_languages
+                    ):
+                        extra_detection_languages.append(pack)
+
+            for lang in extra_detection_languages:
+
+                raw_candidates.extend(
+                    self._run_full_detection(
+                        proc_img,
+                        lang
+                    )
+                )
+
+        # 4. Merge overlapping boxes while retaining recognition
+        # candidates from each detector.
+        merged_boxes = self._merge_detection_candidates(
+            raw_candidates
+        )
+
+        # 5. Recognize each detected region with alternative packs.
+        detections = []
+
+        for merged in merged_boxes:
+
+            raw_box = merged["bbox_poly"]
+
+            base_text = merged["text"]
+            base_confidence = merged["confidence"]
+            base_lang = merged["lang_pack"]
+
+            crop = _crop_polygon_upright(
+                proc_img,
+                raw_box,
+                pad_y=8
+            )
+
+            alternatives = []
+
+            if crop is not None:
+
+                (
+                    best_text,
+                    best_confidence,
+                    best_lang,
+                    alternatives
+                ) = self._recognize_crop_with_alternatives(
+                    crop,
+                    base_text,
+                    base_confidence,
+                    base_lang,
+                    active_scripts
+                )
+
+            else:
+
+                best_text = base_text
+                best_confidence = base_confidence
+                best_lang = base_lang
+
+            if not best_text:
+                continue
+
+            scaled_bbox = [
+                [
+                    round(
+                        float(point[0]) * inverse_scale,
+                        1
+                    ),
+                    round(
+                        float(point[1]) * inverse_scale,
+                        1
+                    )
+                ]
+                for point in raw_box
+            ]
+
+            # Preserve every detector's reading, including readings
+            # that did not become the provisional winner.
+            detector_candidates = []
+
+            for candidate in merged.get(
+                "recognition_candidates",
+                []
+            ):
+
+                detector_candidates.append({
+                    "text": candidate["text"],
+                    "confidence": round(
+                        float(candidate["confidence"]),
+                        4
+                    ),
+                    "lang_pack": candidate["lang_pack"],
+                    "script": candidate["script"],
+                    "source": candidate.get(
+                        "source",
+                        "full_frame_detection"
+                    )
+                })
+
+            # Keep the original detector reading explicitly.
+            detection = {
+                "bbox_poly": scaled_bbox,
+
+                "text": best_text,
+
+                "raw_text": base_text,
+
+                "confidence": round(
+                    float(best_confidence),
+                    4
+                ),
+
+                "lang_pack": best_lang,
+
+                "script": _detect_script(best_text),
+
+                "recognition_candidates": detector_candidates,
+            }
+
+            if alternatives:
+                detection["alternatives"] = alternatives
+
+            detections.append(
+                detection
+            )
+
+        # 6. Preserve contained detections.
+        #
+        # A small detection inside a larger detection can represent
+        # a separate word, number, symbol or visual element.
+        # It must not be silently deleted here.
+        #
+        # Record containment relationships so later stages can
+        # decide whether detections are duplicates or distinct text.
+        for index, detection in enumerate(detections):
+
+            contained_by = []
+
+            for other_index, other in enumerate(detections):
+
+                if index == other_index:
+                    continue
+
+                if len(other["text"]) <= len(detection["text"]):
+                    continue
+
+                containment = self._box_containment(
+                    detection["bbox_poly"],
+                    other["bbox_poly"]
+                )
+
+                if containment >= 0.65:
+
+                    contained_by.append(
+                        other_index
+                    )
+
+            if contained_by:
+                detection["contained_by_detection_indices"] = (
+                    contained_by
+                )
+
+        return detections
+
+
+
+
+
+
+
+
+
+
+import re
+import unicodedata
+from copy import deepcopy
+import cv2
+import numpy as np
+
+from ocr.text_postprocessor import (
+    has_latin_diacritics,
+    validate_english_text,
+    classify_text_role,
+    group_detections_into_rows,
+)
+
+
+class UnifiedFrameExtractor:
+    def __init__(self, ocr_processor, tile_overlap=0.20):
+        self.ocr = ocr_processor
+        self.detector_native_size = getattr(ocr_processor, "native_det_limit", 960)
+        self.tile_overlap = tile_overlap
+
+    # ------------------------------------------------------------------
+    # Script- & Diacritic-Aware OCR Reconciliation
+    # ------------------------------------------------------------------
+    def _has_diacritics(self, text):
+        return has_latin_diacritics(text)
+
+    def _promote_best_alternative(self, det: dict) -> dict:
+        """Keep the detector's original reading as primary.
+
+        Alternative model readings are evidence, not ground truth. They are
+        retained for downstream review and are not promoted merely because a
+        particular language pair or confidence threshold was hard-coded.
+        """
+        result = deepcopy(det)
+        result.setdefault("raw_text", result.get("text", ""))
+        result.setdefault("alternatives", [])
+        result.setdefault("recognition_candidates", [])
+        return result
+
+    @staticmethod
+    def _numeric_signature(text):
+        """Return numeric tokens exactly, including signs and decimal separators."""
+        return re.findall(r"[+-]?\d+(?:[.,]\d+)?", text or "")
+
+    @staticmethod
+    def _candidate_key(candidate):
+        text = unicodedata.normalize("NFC", str(candidate.get("text", ""))).strip()
+        return (text, str(candidate.get("lang_pack", "")), str(candidate.get("source", "")))
+
+    def _merge_evidence_candidates(self, *detections):
+        """Combine OCR readings without throwing away lower-confidence candidates."""
+        combined = []
+        seen = set()
+        for detection in detections:
+            if not detection:
+                continue
+            candidates = []
+            candidates.extend(detection.get("recognition_candidates", []) or [])
+            candidates.extend(detection.get("alternatives", []) or [])
+            if detection.get("text"):
+                candidates.append({
+                    "text": detection.get("text", ""),
+                    "confidence": float(detection.get("confidence", 0.0)),
+                    "lang_pack": detection.get("lang_pack", "unknown"),
+                    "script": detection.get("script", "unknown"),
+                    "source": detection.get("source", "primary_detection"),
+                })
+            for candidate in candidates:
+                item = deepcopy(candidate)
+                if not item.get("text"):
+                    continue
+                key = self._candidate_key(item)
+                if key in seen:
+                    continue
+                seen.add(key)
+                combined.append(item)
+        combined.sort(key=lambda item: float(item.get("confidence", 0.0)), reverse=True)
+        return combined
+
+    def _reconcile_region(self, existing: dict, zoomed: dict) -> dict:
+        """Reconcile full-frame and zoom OCR while preserving both readings."""
+        existing = self._promote_best_alternative(existing)
+        zoomed = self._promote_best_alternative(zoomed)
+
+        ex_text = existing.get("text", "")
+        zoom_text = zoomed.get("text", "")
+        ex_conf = float(existing.get("confidence", 0.0))
+        zoom_conf = float(zoomed.get("confidence", 0.0))
+
+        candidates = self._merge_evidence_candidates(existing, zoomed)
+
+        # Select a provisional display reading only when numeric content is
+        # unchanged. Otherwise keep the full-frame reading and retain the
+        # zoom result as an explicit alternative.
+        choose_zoom = (
+            bool(zoom_text)
+            and self._numeric_signature(ex_text) == self._numeric_signature(zoom_text)
+            and zoom_conf > ex_conf
+        )
+
+        winner = deepcopy(zoomed if choose_zoom else existing)
+        winner["raw_text"] = existing.get("raw_text", ex_text)
+        winner["text"] = winner.get("text", ex_text)
+        winner["confidence"] = round(
+            float(winner.get("confidence", 0.0)), 4
+        )
+
+        winner["recognition_candidates"] = candidates
+        winner["alternatives"] = [
+            candidate for candidate in candidates
+            if candidate.get("text") != winner["text"]
+        ]
+
+        # A disagreement is uncertainty, not a reason to erase either reading.
+        distinct_readings = {
+            self._norm(candidate.get("text", ""))
+            for candidate in candidates
+            if candidate.get("text")
+        }
+        if len(distinct_readings) > 1 or winner["confidence"] < 0.78:
+            winner["is_uncertain"] = True
+
+        merged_ids = []
+        for source in (existing, zoomed):
+            merged_ids.extend(source.get("merged_detection_ids", []) or [])
+            if source.get("detection_id"):
+                merged_ids.append(source["detection_id"])
+        winner["merged_detection_ids"] = sorted(set(merged_ids))
+        winner["source_methods"] = sorted(set(
+            (existing.get("source_methods", []) or [])
+            + (zoomed.get("source_methods", []) or [])
+            + ["full_frame", "zoomed_region"]
+        ))
+        return winner
+
+    # ------------------------------------------------------------------
+    # Layout-Aware XY-Cut Segmentation (Banners -> Panels -> Sections)
+    # ------------------------------------------------------------------
+    def _xy_cut_blocks(self, detections, frame_w, frame_h, depth=0):
+        if len(detections) <= 2 or depth >= 6:
+            return [detections] if detections else []
+
+        rects = [self._poly_to_rect(d["bbox_poly"]) for d in detections]
+
+        if depth == 0 and frame_h > 0:
+            top_items, mid_items, bot_items = [], [], []
+            bot_candidates = [
+                (d, r) for d, r in zip(detections, rects)
+                if 0.5 * (r[1] + r[3]) >= frame_h * 0.875
+            ]
+            peel_bottom = 0 < len(bot_candidates) <= 6
+
+            for d, r in zip(detections, rects):
+                yc = 0.5 * (r[1] + r[3])
+                box_w = r[2] - r[0]
+                if yc <= frame_h * 0.145 and box_w <= frame_w * 0.92:
+                    top_items.append(d)
+                elif peel_bottom and yc >= frame_h * 0.875:
+                    bot_items.append(d)
+                else:
+                    mid_items.append(d)
+
+            if (top_items or bot_items) and mid_items:
+                blocks = []
+                if top_items:
+                    blocks.extend(self._xy_cut_blocks(top_items, frame_w, frame_h, depth + 1))
+                blocks.extend(self._xy_cut_blocks(mid_items, frame_w, frame_h, depth + 1))
+                if bot_items:
+                    blocks.extend(self._xy_cut_blocks(bot_items, frame_w, frame_h, depth + 1))
+                return blocks
+
+        # Split major vertical panel gutters (2.8% frame width) so table columns stay together
+        # while distinct side-by-side panels (left product vs right slide, left table vs right table) separate.
+        x_intervals = sorted((r[0], r[2]) for r in rects)
+        x_merged = [x_intervals[0]]
+        x_gap_thresh = max(24.0, frame_w * 0.028)
+        for x1, x2 in x_intervals[1:]:
+            px1, px2 = x_merged[-1]
+            if x1 <= px2 + x_gap_thresh:
+                x_merged[-1] = (px1, max(px2, x2))
+            else:
+                x_merged.append((x1, x2))
+
+        if len(x_merged) > 1:
+            x_cuts = [0.5 * (x_merged[i][1] + x_merged[i + 1][0]) for i in range(len(x_merged) - 1)]
+            x_buckets = [[] for _ in range(len(x_cuts) + 1)]
+            for d, r in zip(detections, rects):
+                xc = 0.5 * (r[0] + r[2])
+                idx = 0
+                for c in x_cuts:
+                    if xc > c:
+                        idx += 1
+                x_buckets[idx].append(d)
+            blocks = []
+            for b in x_buckets:
+                if b:
+                    blocks.extend(self._xy_cut_blocks(b, frame_w, frame_h, depth + 1))
+            return blocks
+
+        # Split vertically stacked cards/sections (2.5% frame height) without splitting table rows
+        y_intervals = sorted((r[1], r[3]) for r in rects)
+        y_merged = [y_intervals[0]]
+        y_gap_thresh = max(18.0, frame_h * 0.025)
+        for y1, y2 in y_intervals[1:]:
+            py1, py2 = y_merged[-1]
+            if y1 <= py2 + y_gap_thresh:
+                y_merged[-1] = (py1, max(py2, y2))
+            else:
+                y_merged.append((y1, y2))
+
+        if len(y_merged) > 1:
+            y_cuts = [0.5 * (y_merged[i][1] + y_merged[i + 1][0]) for i in range(len(y_merged) - 1)]
+            y_buckets = [[] for _ in range(len(y_cuts) + 1)]
+            for d, r in zip(detections, rects):
+                yc = 0.5 * (r[1] + r[3])
+                idx = 0
+                for c in y_cuts:
+                    if yc > c:
+                        idx += 1
+                y_buckets[idx].append(d)
+            blocks = []
+            for b in y_buckets:
+                if b:
+                    blocks.extend(self._xy_cut_blocks(b, frame_w, frame_h, depth + 1))
+            return blocks
+
+        return [detections]
+
+    def _group_rows_reading_order(self, detections):
+        return group_detections_into_rows(detections, row_y_tolerance_ratio=0.50)
+
+    def _sort_reading_order(self, detections):
+        return [d for row in self._group_rows_reading_order(detections) for d in row]
+
+    def _block_bbox(self, block_dets):
+        xs, ys = [], []
+        for d in block_dets:
+            for pt in d.get("bbox_poly", []):
+                xs.append(pt[0])
+                ys.append(pt[1])
+        if not xs:
+            return [0.0, 0.0, 0.0, 0.0]
+        return [round(min(xs), 1), round(min(ys), 1), round(max(xs), 1), round(max(ys), 1)]
+
+    def _classify_region_type(self, block_dets, bbox, frame_w, frame_h, has_table, has_graph):
+        x1, y1, x2, y2 = bbox
+        yc = 0.5 * (y1 + y2)
+        joined_text = " ".join(d.get("validated_text", d.get("text", "")) for d in block_dets).lower()
+
+        if yc >= frame_h * 0.875:
+            if len(joined_text) >= 25 and x1 >= frame_w * 0.14 and x2 <= frame_w * 0.86:
+                return "subtitle_overlay"
+            return "footer_bar"
+
+        if yc <= frame_h * 0.145:
+            return "header_banner"
+
+        has_tilt = any(abs(float(d.get("tilt_angle", 0.0))) > 2.5 for d in block_dets)
+        has_pack_unit = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*(?:ml|cl|l|mg|g|kg|oz|fl\.?\s*oz|pcs)\b", joined_text))
+        if (x2 <= frame_w * 0.38 or x1 >= frame_w * 0.62) and (has_tilt or has_pack_unit) and not has_table and not has_graph:
+            return "product_packaging"
+
+        if has_table:
+            return "data_table"
+        if has_graph:
+            return "chart_graph"
+        return "content_panel"
+
+    # ------------------------------------------------------------------
+    # Column-Cluster Table Reconstruction
+    # ------------------------------------------------------------------
+    def _extract_aligned_tables(self, block_rows, frame_w, frame_h, start_id=1):
+        if len(block_rows) < 3 or frame_w <= 0:
+            return []
+
+        multi_cell_rows = [r for r in block_rows if len(r) >= 2]
+        if len(multi_cell_rows) < 3:
+            return []
+
+        x_tol = frame_w * 0.055
+        all_xs = sorted(
+            0.5 * (self._poly_to_rect(d["bbox_poly"])[0] + self._poly_to_rect(d["bbox_poly"])[2])
+            for r in multi_cell_rows for d in r
+        )
+        col_clusters = []
+        for x in all_xs:
+            placed = False
+            for c in col_clusters:
+                if abs(x - c[0]) <= x_tol:
+                    c[1].append(x)
+                    c[0] = sum(c[1]) / len(c[1])
+                    placed = True
+                    break
+            if not placed:
+                col_clusters.append([x, [x]])
+
+        dominant_cols = sorted(c[0] for c in col_clusters if len(c[1]) >= 3)
+        if len(dominant_cols) < 2:
+            return []
+
+        mapped_rows = []
+        for r in block_rows:
+            y_avg = sum(
+                0.5 * (self._poly_to_rect(d["bbox_poly"])[1] + self._poly_to_rect(d["bbox_poly"])[3])
+                for d in r
+            ) / len(r)
+            if frame_h > 0 and y_avg >= frame_h * 0.94 and len(r) == 1:
+                continue
+
+            col_map = {}
+            for d in r:
+                xc = 0.5 * (self._poly_to_rect(d["bbox_poly"])[0] + self._poly_to_rect(d["bbox_poly"])[2])
+                best_idx = min(range(len(dominant_cols)), key=lambda i: abs(xc - dominant_cols[i]))
+                if abs(xc - dominant_cols[best_idx]) <= x_tol * 1.45:
+                    txt = d.get("validated_text", d["text"])
+                    col_map[best_idx] = f"{col_map[best_idx]} / {txt}" if best_idx in col_map else txt
+
+            if len(col_map) >= 2:
+                mapped_rows.append(col_map)
+
+        if len(mapped_rows) < 3:
+            return []
+
+        header_idx = 0
+        for idx, cmap in enumerate(mapped_rows[:3]):
+            if len(cmap) >= max(2, len(dominant_cols) - 1):
+                header_idx = idx
+                break
+
+        header_map = mapped_rows[header_idx]
+        headers = [header_map.get(c_i, f"col_{c_i + 1}") for c_i in range(len(dominant_cols))]
+
+        numeric_headers = sum(1 for h in headers if re.fullmatch(r"[+-]?\d+(?:[.,]\d+)?%?", h.strip()))
+        if numeric_headers > len(headers) / 2.0:
+            return []
+
+        records = []
+        for cmap in mapped_rows[header_idx + 1:]:
+            has_numeric_cell = any(
+                bool(re.search(r"\d", val)) for c_i, val in cmap.items() if c_i >= 1
+            )
+            if not has_numeric_cell and records and len(cmap) <= len(dominant_cols) - 1:
+                prev = records[-1]
+                for c_i, val in cmap.items():
+                    h_key = headers[c_i]
+                    if h_key in prev and val not in prev[h_key]:
+                        prev[h_key] = f"{prev[h_key]} | {val}"
+                    elif h_key not in prev:
+                        prev[h_key] = val
+            else:
+                row_obj = {
+                    headers[c_i]: cmap[c_i]
+                    for c_i in sorted(cmap.keys())
+                }
+                records.append(row_obj)
+
+        if len(records) < 2:
+            return []
+
+        return [{
+            "table_id": start_id,
+            "headers": headers,
+            "rows": records,
+        }]
+
+    # ------------------------------------------------------------------
+    # Structured Graph & Chart Extraction (Zero Fabricated Values)
+    # ------------------------------------------------------------------
+    def _extract_graphs_from_region(self, block_dets, b_lines, has_table=False, start_id=1):
+        if has_table:
+            return []
+
+        texts = [d.get("validated_text", d["text"]).strip() for d in block_dets]
+        joined = " ".join(texts)
+
+        pct_tokens = re.findall(r"[+-]?\d+(?:[.,]\d+)?%", joined)
+        axis_ticks = [
+            t for t in texts
+            if re.fullmatch(r"(?:[₽€$¥£₹PР]\s*)?[+-]?\d[\d\s.,]*%?", t) and len(t) <= 10
+        ]
+        short_x_labels = [
+            t for t in texts
+            if re.fullmatch(r"(?:20\d{2}|19\d{2}|Q[1-4]|[A-Za-zА-Яа-я]{2,4}\.?)", t)
+        ]
+
+        chart_type = None
+        if len(short_x_labels) >= 4 and len(axis_ticks) >= 3:
+            chart_type = "line_chart"
+        elif len(pct_tokens) >= 4 and len(axis_ticks) < 4:
+            chart_type = "pie_or_donut_chart"
+        elif len(pct_tokens) >= 2 and (len(axis_ticks) >= 3 or re.search(r"\bp\s*[<=>]\s*0?\.\d+", joined.lower())):
+            chart_type = "bar_chart"
+
+        if not chart_type:
+            return []
+
+        title = ""
+        for line in b_lines:
+            if not re.fullmatch(r"(?:[₽€$¥£₹PР]\s*)?[+-]?\d[\d\s.,]*%?", line.strip()):
+                title = line.strip()
+                break
+
+        series = []
+        x_axis_labels = []
+        y_axis_labels = []
+
+        if chart_type == "line_chart":
+            y_axis_labels = axis_ticks
+            x_axis_labels = short_x_labels
+            for t in texts:
+                if t not in axis_ticks and re.search(r"(?:[₽€$¥£₹PР]\s*\d|\d\s*[₽€$¥£₹]|[+-]\d+(?:[.,]\d+)?%)", t):
+                    series.append({"label": "explicit_point_or_delta", "value": t})
+        elif chart_type == "pie_or_donut_chart":
+            for line in b_lines:
+                m = re.search(r"(.+?)\s*[-–:|]?\s*(\d+(?:[.,]\d+)?%)", line)
+                if m and len(m.group(1).strip()) >= 2:
+                    series.append({
+                        "category": m.group(1).strip(" -–:|"),
+                        "percentage": m.group(2),
+                    })
+            if not series:
+                for p in pct_tokens:
+                    series.append({"category": "unresolved_slice_label", "percentage": p})
+        elif chart_type == "bar_chart":
+            y_axis_labels = axis_ticks
+            for t in texts:
+                if t not in axis_ticks and re.search(r"[+-]?\d+(?:[.,]\d+)?%", t):
+                    series.append({"label": "displayed_metric", "value": t})
+                elif re.search(r"\bn\s*=\s*\d+", t.lower()):
+                    x_axis_labels.append(t)
+
+        return [{
+            "graph_id": start_id,
+            "chart_title": title,
+            "chart_type": chart_type,
+            "x_axis_labels": x_axis_labels,
+            "y_axis_labels": y_axis_labels,
+            "data_series": series,
+            "raw_lines": b_lines,
+        }]
+
+    # ------------------------------------------------------------------
+    # Tiling, Deskewing & Main Frame Extraction
+    # ------------------------------------------------------------------
+    def _generate_tiles(self, w, h):
+        cols = max(1, int(np.ceil(w / float(self.detector_native_size))))
+        rows = max(1, int(np.ceil(h / float(self.detector_native_size))))
+        if cols == 1 and rows == 1:
+            if h >= w:
+                rows = 2
+            else:
+                cols = 2
+
+        tile_w = int(w / (cols - self.tile_overlap * (cols - 1))) if cols > 1 else w
+        tile_h = int(h / (rows - self.tile_overlap * (rows - 1))) if rows > 1 else h
+        step_x = int(tile_w * (1 - self.tile_overlap)) if cols > 1 else w
+        step_y = int(tile_h * (1 - self.tile_overlap)) if rows > 1 else h
+
+        tiles = []
+        for r in range(rows):
+            for c in range(cols):
+                x1 = min(c * step_x, max(0, w - tile_w))
+                y1 = min(r * step_y, max(0, h - tile_h))
+                tiles.append((x1, y1, min(w, x1 + tile_w), min(h, y1 + tile_h)))
+        return tiles
+
+    def _deskew_and_enhance_crop(self, crop, angle):
+        min_dim = min(crop.shape[:2])
+        scale = max(1.0, float(self.detector_native_size) / float(max(min_dim, 1)))
+        upscaled = (
+            cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            if scale > 1.0 else crop
+        )
+
+        lab = cv2.cvtColor(upscaled, cv2.COLOR_BGR2LAB)
+        l, a, b = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        enhanced = cv2.cvtColor(cv2.merge((clahe.apply(l), a, b)), cv2.COLOR_LAB2BGR)
+
+        if abs(angle) > 2.0:
+            ch, cw = enhanced.shape[:2]
+            M = cv2.getRotationMatrix2D((cw // 2, ch // 2), angle, 1.0)
+            enhanced = cv2.warpAffine(
+                enhanced, M, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            )
+        return enhanced, scale
+
+    def _norm(self, text):
+        return "".join(c.lower() for c in unicodedata.normalize("NFC", text) if c.isalnum())
+
+    def _has_decimal(self, text):
+        return bool(re.search(r"\d[.,]\d", text))
+
+    def _poly_to_rect(self, poly):
+        pts = np.array(poly, dtype=np.float32)
+        x1, y1 = np.min(pts, axis=0)
+        x2, y2 = np.max(pts, axis=0)
+        return (float(x1), float(y1), float(x2), float(y2))
+
+    def _rect_iou(self, box_a, box_b):
+        ix1 = max(box_a[0], box_b[0])
+        iy1 = max(box_a[1], box_b[1])
+        ix2 = min(box_a[2], box_b[2])
+        iy2 = min(box_a[3], box_b[3])
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        area_a = max(1.0, (box_a[2] - box_a[0]) * (box_a[3] - box_a[1]))
+        area_b = max(1.0, (box_b[2] - box_b[0]) * (box_b[3] - box_b[1]))
+        return inter / (area_a + area_b - inter)
+
+    def _same_spatial_box(self, box_a, box_b):
+        if self._rect_iou(box_a, box_b) >= 0.25:
+            return True
+        cax, cay = 0.5 * (box_a[0] + box_a[2]), 0.5 * (box_a[1] + box_a[3])
+        cbx, cby = 0.5 * (box_b[0] + box_b[2]), 0.5 * (box_b[1] + box_b[3])
+        in_b = (box_b[0] <= cax <= box_b[2]) and (box_b[1] <= cay <= box_b[3])
+        in_a = (box_a[0] <= cbx <= box_a[2]) and (box_a[1] <= cby <= box_a[3])
+        return in_b and in_a
+
+    def extract_frame(self, frame, segment_info):
+        """Extract visual text while retaining raw, zoomed and uncertain evidence."""
+        h, w = frame.shape[:2]
+        seg_id = segment_info["segment_id"]
+
+        # Pass 1: full-frame OCR. Keep a deep copy as the unmodified source record.
+        full_raw = self.ocr.extract_text(frame) or []
+        full_detections = self._sort_reading_order(full_raw)
+        for idx, detection in enumerate(full_detections, start=1):
+            detection.setdefault("raw_text", detection.get("text", ""))
+            detection["detection_id"] = f"seg{seg_id}_full_{idx:04d}"
+            detection["source_methods"] = ["full_frame"]
+
+        # Low-confidence evidence is retained, not filtered out.
+        uncertain_detections = []
+        for detection in full_detections:
+            if float(detection.get("confidence", 0.0)) < 0.78:
+                item = deepcopy(detection)
+                item["uncertainty_reason"] = "low_ocr_confidence"
+                uncertain_detections.append(item)
+
+        zoomed_candidates = []
+        processed_crops = set()
+        tile_candidate_count = 0
+
+        # Pass 2: tiled OCR for small and localized text.
+        for tx1, ty1, tx2, ty2 in self._generate_tiles(w, h):
+            tile = frame[ty1:ty2, tx1:tx2]
+            tile_h, tile_w = tile.shape[:2]
+            max_side = max(tile_h, tile_w)
+            scale = max(
+                1.0,
+                float(self.detector_native_size) / float(max(max_side, 1))
+            )
+            tile_input = (
+                cv2.resize(
+                    tile, None, fx=scale, fy=scale,
+                    interpolation=cv2.INTER_CUBIC
+                ) if scale > 1.0 else tile
+            )
+            tin_h, tin_w = tile_input.shape[:2]
+
+            for detection in (self.ocr.extract_text(tile_input) or []):
+                polygon = detection.get("bbox_poly")
+                if not polygon or len(polygon) != 4:
+                    continue
+
+                tile_points = np.asarray(polygon, dtype=np.float32)
+                # Keep tile-edge detections: overlapping tiles can still provide
+                # useful partial evidence. Geometry is translated to frame space.
+                full_polygon = [
+                    [float(point[0]) / scale + tx1,
+                     float(point[1]) / scale + ty1]
+                    for point in polygon
+                ]
+                points = np.asarray(full_polygon, dtype=np.float32)
+                angle = float(np.degrees(np.arctan2(
+                    points[1][1] - points[0][1],
+                    points[1][0] - points[0][0]
+                )))
+                det_rect = self._poly_to_rect(full_polygon)
+
+                px1, py1 = np.min(points, axis=0)
+                px2, py2 = np.max(points, axis=0)
+                diagonal = float(np.hypot(px2 - px1, py2 - py1))
+                margin = int(diagonal * 0.45)
+                cx1 = max(0, int(px1) - margin)
+                cy1 = max(0, int(py1) - margin)
+                cx2 = min(w, int(px2) + margin)
+                cy2 = min(h, int(py2) + margin)
+
+                if cx2 <= cx1 or cy2 <= cy1:
+                    continue
+
+                # Crop de-duplication is geometry + text aware. Nearby but
+                # distinct text boxes are not discarded merely for sharing a bin.
+                norm_text = self._norm(detection.get("text", ""))
+                crop_key = (
+                    round(cx1 / 8), round(cy1 / 8),
+                    round(cx2 / 8), round(cy2 / 8), norm_text
+                )
+                if crop_key in processed_crops:
+                    continue
+                processed_crops.add(crop_key)
+
+                crop = frame[cy1:cy2, cx1:cx2]
+                items = [detection]
+                used_deskew = False
+                sc_h, sc_w = crop.shape[:2] if crop.size else (0, 0)
+
+                if crop.size > 0 and abs(angle) > 3.0:
+                    straight_crop, _ = self._deskew_and_enhance_crop(crop, angle)
+                    sc_h, sc_w = straight_crop.shape[:2]
+                    refined = self.ocr.extract_text(straight_crop) or []
+                    if refined:
+                        items = refined
+                        used_deskew = True
+
+                for item in items:
+                    text = item.get("text", "")
+                    confidence = float(item.get("confidence", 0.0))
+                    if not text:
+                        continue
+
+                    tile_candidate_count += 1
+                    if confidence < 0.78:
+                        uncertain_detections.append({
+                            "detection_id": f"seg{seg_id}_unc_{len(uncertain_detections) + 1:04d}",
+                            "bbox_poly": deepcopy(full_polygon),
+                            "text": text,
+                            "raw_text": item.get("raw_text", text),
+                            "confidence": round(confidence, 4),
+                            "lang_pack": item.get("lang_pack", "unknown"),
+                            "script": item.get("script", "unknown"),
+                            "alternatives": deepcopy(item.get("alternatives", [])),
+                            "recognition_candidates": deepcopy(item.get("recognition_candidates", [])),
+                            "region_bbox": [cx1, cy1, cx2, cy2],
+                            "uncertainty_reason": "low_ocr_confidence",
+                        })
+
+                    # Do not discard low-confidence text. The confidence and
+                    # uncertainty are preserved for later interpretation.
+                    ipoly = item.get("bbox_poly")
+                    if used_deskew and ipoly and sc_w and sc_h:
+                        ipts = np.asarray(ipoly, dtype=np.float32)
+                        if (
+                            np.min(ipts[:, 0]) < sc_w * 0.02
+                            or np.max(ipts[:, 0]) > sc_w * 0.98
+                            or np.min(ipts[:, 1]) < sc_h * 0.02
+                            or np.max(ipts[:, 1]) > sc_h * 0.98
+                        ):
+                            # Retain the original tile detection if deskew crop
+                            # recognition touches the crop boundary.
+                            item = detection
+                            text = item.get("text", "")
+                            confidence = float(item.get("confidence", 0.0))
+
+                    if not self._norm(text):
+                        continue
+
+                    candidate = {
+                        "bbox_poly": deepcopy(full_polygon),
+                        "text": text,
+                        "raw_text": item.get("raw_text", text),
+                        "confidence": round(confidence, 4),
+                        "lang_pack": item.get("lang_pack", "unknown"),
+                        "script": item.get("script", "unknown"),
+                        "region_bbox": [cx1, cy1, cx2, cy2],
+                        "tilt_angle": round(angle, 2),
+                        "alternatives": deepcopy(item.get("alternatives", [])),
+                        "recognition_candidates": deepcopy(item.get("recognition_candidates", [])),
+                        "source_methods": ["tile_ocr"] + (["deskew_ocr"] if used_deskew else []),
+                        "_rect": det_rect,
+                        "_norm": self._norm(text),
+                    }
+                    zoomed_candidates.append(candidate)
+
+        # De-duplicate only genuinely repeated spatial+text detections.
+        # Different readings in the same region remain separate candidates.
+        zoomed_candidates.sort(
+            key=lambda item: float(item.get("confidence", 0.0)),
+            reverse=True
+        )
+        zoomed_detections = []
+        for candidate in zoomed_candidates:
+            duplicate_index = None
+            for index, kept in enumerate(zoomed_detections):
+                same_region = self._same_spatial_box(
+                    candidate["_rect"],
+                    self._poly_to_rect(kept["bbox_poly"])
+                )
+                same_text = candidate["_norm"] == self._norm(kept.get("text", ""))
+                if same_region and same_text:
+                    duplicate_index = index
+                    break
+
+            if duplicate_index is not None:
+                kept = zoomed_detections[duplicate_index]
+                kept["recognition_candidates"] = self._merge_evidence_candidates(
+                    kept, candidate
+                )
+                kept["alternatives"] = [
+                    item for item in kept["recognition_candidates"]
+                    if item.get("text") != kept.get("text")
+                ]
+                kept.setdefault("source_methods", []).extend(
+                    candidate.get("source_methods", [])
+                )
+                continue
+
+            output = {
+                "detection_id": f"seg{seg_id}_zoom_{len(zoomed_detections) + 1:04d}",
+                "bbox_poly": candidate["bbox_poly"],
+                "text": candidate["text"],
+                "raw_text": candidate.get("raw_text", candidate["text"]),
+                "confidence": candidate["confidence"],
+                "lang_pack": candidate["lang_pack"],
+                "script": candidate["script"],
+                "region_bbox": candidate["region_bbox"],
+                "tilt_angle": candidate["tilt_angle"],
+                "source_methods": candidate.get("source_methods", ["tile_ocr"]),
+                "recognition_candidates": candidate.get("recognition_candidates", []),
+                "alternatives": candidate.get("alternatives", []),
+            }
+            if output["confidence"] < 0.78:
+                output["is_uncertain"] = True
+            zoomed_detections.append(output)
+
+        # Reconcile tile detections against full-frame detections by geometry.
+        # Text equality is deliberately not required: OCR variants are evidence.
+        consolidated = []
+        merged_count = 0
+        for detection in full_detections:
+            entry = self._promote_best_alternative(detection)
+            if float(entry.get("confidence", 0.0)) < 0.78:
+                entry["is_uncertain"] = True
+            entry["outcome"] = "retained_from_full_frame"
+            consolidated.append(entry)
+
+        for zoomed in zoomed_detections:
+            zoom_rect = self._poly_to_rect(zoomed["bbox_poly"])
+            matching_indices = [
+                index for index, existing in enumerate(consolidated)
+                if self._same_spatial_box(
+                    zoom_rect,
+                    self._poly_to_rect(existing["bbox_poly"])
+                )
+            ]
+
+            if matching_indices:
+                # Merge with the closest spatial match; leave other detections
+                # intact because overlapping text boxes may represent distinct words.
+                best_index = max(
+                    matching_indices,
+                    key=lambda index: self._rect_iou(
+                        zoom_rect,
+                        self._poly_to_rect(consolidated[index]["bbox_poly"])
+                    )
+                )
+                consolidated[best_index] = self._reconcile_region(
+                    consolidated[best_index], zoomed
+                )
+                consolidated[best_index]["outcome"] = "merged_full_and_zoomed"
+                merged_count += 1
+            else:
+                item = self._promote_best_alternative(zoomed)
+                item["outcome"] = "retained_from_zoomed"
+                if float(item.get("confidence", 0.0)) < 0.78:
+                    item["is_uncertain"] = True
+                consolidated.append(item)
+
+        # Preserve nested/sub-box detections. Mark possible containment rather
+        # than deleting the smaller detection and losing its source evidence.
+        for index, detection in enumerate(consolidated):
+            rect = self._poly_to_rect(detection["bbox_poly"])
+            area = max(
+                1.0,
+                (rect[2] - rect[0]) * (rect[3] - rect[1])
+            )
+            relationships = []
+            for other_index, other in enumerate(consolidated):
+                if index == other_index:
+                    continue
+                other_rect = self._poly_to_rect(other["bbox_poly"])
+                intersection = (
+                    max(0.0, min(rect[2], other_rect[2]) - max(rect[0], other_rect[0]))
+                    * max(0.0, min(rect[3], other_rect[3]) - max(rect[1], other_rect[1]))
+                )
+                containment = intersection / area
+                if containment >= 0.60:
+                    relationships.append({
+                        "related_detection_id": other.get("detection_id"),
+                        "relationship": "contained_or_overlapping",
+                        "overlap_ratio": round(containment, 4),
+                    })
+            if relationships:
+                detection["spatial_relationships"] = relationships
+
+        # Keep OCR text immutable. Validation is an additional interpretation
+        # field and never overwrites the original recognition result.
+        reconciled_detections = []
+        for detection in consolidated:
+            raw_text = detection.get("raw_text", detection.get("text", ""))
+            primary_text = detection.get("text", raw_text)
+            raw, validated, corrected = validate_english_text(
+                primary_text,
+                alternatives=detection.get("alternatives", []),
+                confidence=float(detection.get("confidence", 1.0)),
+            )
+            detection["raw_text"] = raw_text or raw
+            detection["validated_text"] = validated or primary_text
+            detection["validation_applied"] = bool(corrected)
+            detection["text"] = primary_text
+            reconciled_detections.append(detection)
+
+        heights = [
+            max(
+                1.0,
+                self._poly_to_rect(detection["bbox_poly"])[3]
+                - self._poly_to_rect(detection["bbox_poly"])[1]
+            )
+            for detection in reconciled_detections
+        ]
+        median_h = float(np.median(heights)) if heights else 20.0
+
+        blocks = self._xy_cut_blocks(reconciled_detections, w, h)
+        reading_order_blocks = []
+        reading_order_lines = []
+        structured_tables = []
+        structured_graphs = []
+        structured_regions = []
+
+        for block_index, block in enumerate(blocks, start=1):
+            block_rows = self._group_rows_reading_order(block)
+            block_bbox = self._block_bbox(block)
+            block_lines = []
+            structured_elements = []
+
+            block_tables = self._extract_aligned_tables(
+                block_rows, w, h,
+                start_id=len(structured_tables) + 1
+            )
+            structured_tables.extend(block_tables)
+
+            for row in block_rows:
+                if not row:
+                    continue
+
+                line_text = (
+                    " | ".join(
+                        detection.get("validated_text", detection["text"])
+                        for detection in row
+                    ) if len(row) > 1 else
+                    row[0].get("validated_text", row[0]["text"])
+                )
+                block_lines.append(line_text)
+                reading_order_lines.append(line_text)
+
+                row_rect = self._poly_to_rect(row[0]["bbox_poly"])
+                box_height = max(1.0, row_rect[3] - row_rect[1])
+                y_ratio = (
+                    0.5 * (row_rect[1] + row_rect[3])
+                ) / float(max(h, 1))
+                role = classify_text_role(
+                    line_text,
+                    box_height=box_height,
+                    median_height=median_h,
+                    y_center_ratio=y_ratio,
+                    in_table=bool(block_tables),
+                    in_graph=False,
+                )
+                structured_elements.append({
+                    "role": role,
+                    "raw_text": " | ".join(
+                        detection.get("raw_text", detection["text"])
+                        for detection in row
+                    ),
+                    "validated_text": line_text,
+                    "detection_refs": [
+                        detection.get("detection_id") for detection in row
+                        if detection.get("detection_id")
+                    ],
+                })
+
+            block_graphs = self._extract_graphs_from_region(
+                block,
+                block_lines,
+                has_table=bool(block_tables),
+                start_id=len(structured_graphs) + 1,
+            )
+            structured_graphs.extend(block_graphs)
+
+            region_type = self._classify_region_type(
+                block,
+                block_bbox,
+                w,
+                h,
+                has_table=bool(block_tables),
+                has_graph=bool(block_graphs),
+            )
+            region_scripts = sorted({
+                detection.get("script", "unknown")
+                for detection in block
+                if detection.get("script")
+            })
+            min_confidence = min(
+                (float(detection.get("confidence", 1.0)) for detection in block),
+                default=1.0,
+            )
+            detection_refs = [
+                detection.get("detection_id") for detection in block
+                if detection.get("detection_id")
+            ]
+
+            if block_lines:
+                reading_order_blocks.append({
+                    "block_id": block_index,
+                    "region_type": region_type,
+                    "bbox": block_bbox,
+                    "lines": block_lines,
+                    "elements": structured_elements,
+                })
+                structured_regions.append({
+                    "region_id": f"seg{seg_id}_reg{block_index:02d}",
+                    "region_type": region_type,
+                    "bbox": block_bbox,
+                    "source_frame": segment_info["keyframe_file"],
+                    "timestamp": segment_info["start_timestamp"],
+                    "scripts": region_scripts,
+                    "reading_order_index": block_index,
+                    "detection_count": len(block),
+                    "detection_refs": detection_refs,
+                    "raw_text": "\n".join(
+                        element["raw_text"] for element in structured_elements
+                    ),
+                    "validated_text": "\n".join(block_lines),
+                    "min_confidence": round(min_confidence, 4),
+                    "has_uncertain_tokens": min_confidence < 0.78,
+                })
+
+        detected_scripts = sorted({
+            detection.get("script", "unknown")
+            for detection in reconciled_detections
+            if detection.get("script")
+        })
+        total_raw_candidates = len(full_detections) + len(zoomed_detections)
+        unresolved_count = sum(
+            1 for detection in reconciled_detections
+            if detection.get("is_uncertain")
+        )
+        expected_accounted = len(reconciled_detections) + merged_count
+        unexpectedly_lost = max(
+            0,
+            total_raw_candidates - expected_accounted
+        )
+
+        return {
+            "segment_id": seg_id,
+            "start_timestamp": segment_info["start_timestamp"],
+            "end_timestamp": segment_info["end_timestamp"],
+            "keyframe_index": segment_info["keyframe_index"],
+            "keyframe_file": segment_info["keyframe_file"],
+            "sharpness": segment_info["sharpness"],
+            "detected_scripts": detected_scripts,
+            "information_loss_audit": {
+                "total_detected_regions": total_raw_candidates,
+                "full_frame_regions": len(full_detections),
+                "zoomed_regions": len(zoomed_detections),
+                "tile_recognition_candidates": tile_candidate_count,
+                "regions_retained": len(reconciled_detections),
+                "regions_merged": merged_count,
+                "regions_unresolved": unresolved_count + len(uncertain_detections),
+                "regions_unexpectedly_lost": unexpectedly_lost,
+            },
+            "structured_regions": structured_regions,
+            "reading_order_blocks": reading_order_blocks,
+            "structured_tables": structured_tables,
+            "structured_graphs": structured_graphs,
+            "reconciled_detections": reconciled_detections,
+            "full_frame_detections": full_detections,
+            "zoomed_region_detections": zoomed_detections,
+            "uncertain_detections": uncertain_detections,
+            "combined_visual_text": "\n".join(reading_order_lines),
+        }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Location: ocr/text_postprocessor.py
+# Filename: text_postprocessor.py
+
+"""Multilingual OCR text preservation, conservative validation and layout helpers.
+
+This module deliberately separates OCR evidence from optional validated text.
+It does not translate, transliterate, spell-correct or invent missing content.
+"""
+
+import re
+import unicodedata
+from difflib import SequenceMatcher
+from typing import List, Dict, Any, Tuple, Optional
+
+
+# ---------------------------------------------------------------------------
+# Unicode normalization and script identification
+# ---------------------------------------------------------------------------
+
+def normalize_multilingual_text(text: str) -> str:
+    """Normalize canonically equivalent Unicode while preserving characters."""
+    if text is None:
+        return ""
+    value = unicodedata.normalize("NFC", str(text))
+    # Normalize whitespace only; do not remove punctuation or symbols.
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def detect_unicode_script(text: str) -> str:
+    """Return the dominant Unicode script; this is not language detection."""
+    if not text:
+        return "unknown"
+
+    counts: Dict[str, int] = {}
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        name = unicodedata.name(ch, "")
+        if not name:
+            continue
+
+        if "HIRAGANA" in name or "KATAKANA" in name:
+            script = "kana"
+        elif "CJK" in name or "IDEOGRAPH" in name:
+            script = "cjk"
+        elif "HANGUL" in name:
+            script = "hangul"
+        elif "ARABIC" in name:
+            script = "arabic"
+        elif "CYRILLIC" in name:
+            script = "cyrillic"
+        elif "DEVANAGARI" in name:
+            script = "devanagari"
+        elif "TAMIL" in name:
+            script = "tamil"
+        elif "TELUGU" in name:
+            script = "telugu"
+        elif "KANNADA" in name:
+            script = "kannada"
+        elif "LATIN" in name:
+            script = "latin"
+        else:
+            script = name.split()[0].lower()
+        counts[script] = counts.get(script, 0) + 1
+
+    if not counts:
+        return "numeric_symbol" if any(c.isdigit() for c in text) else "unknown"
+
+    # Kana is a useful distinguishing signal for Japanese mixed with CJK.
+    if counts.get("kana", 0):
+        return "kana"
+    return max(counts.items(), key=lambda item: item[1])[0]
+
+
+def is_clean_latin_or_numeric(text: str) -> bool:
+    """Compatibility helper: identify mostly alphanumeric Latin/numeric text."""
+    if not text:
+        return False
+    valid = sum(
+        1 for ch in text
+        if ch.isalnum() or ch in " .,-:/()%+°|&'\"!?#@*[]₹$€£¥₽"
+    )
+    return valid / max(len(text), 1) >= 0.90
+
+
+def has_latin_diacritics(text: str) -> bool:
+    """Return True when a Latin letter has a non-ASCII code point."""
+    for ch in unicodedata.normalize("NFC", text or ""):
+        if ch.isalpha() and "LATIN" in unicodedata.name(ch, "") and ord(ch) > 127:
+            return True
+    return False
+
+
+def _extract_numbers(text: str) -> List[str]:
+    """Extract numeric tokens, preserving signs and decimal separators."""
+    return re.findall(r"[+\-−]?\d+(?:[.,٫٬]\d+)?", text or "")
+
+
+def _looks_like_cyrillic_translit_noise(text: str) -> bool:
+    """Compatibility helper retained; no automatic transliteration is performed."""
+    words = re.findall(r"[A-Za-z]{4,}", text or "")
+    return any(
+        any(c.islower() for c in word[1:-1]) and any(c.isupper() for c in word[1:])
+        for word in words
+    )
+
+
+def _preserves_proper_casing(raw: str, alt: str) -> bool:
+    """Check that an alternative does not degrade obvious Latin casing."""
+    raw_words = re.findall(r"[A-Za-zÀ-ÿ]+", raw or "")
+    alt_words = re.findall(r"[A-Za-zÀ-ÿ]+", alt or "")
+    if len(raw_words) != len(alt_words):
+        return False
+    for original, candidate in zip(raw_words, alt_words):
+        if original.isupper() and not candidate.isupper():
+            return False
+        if original[:1].isupper() and candidate[:1].islower():
+            return False
+        original_internal = sum(c.isupper() for c in original[1:])
+        candidate_internal = sum(c.isupper() for c in candidate[1:])
+        if original_internal > candidate_internal:
+            return False
+    return True
+
+
+def _same_numeric_evidence(raw: str, candidate: str) -> bool:
+    """Require numeric tokens to remain identical before accepting a correction."""
+    return _extract_numbers(raw) == _extract_numbers(candidate)
+
+
+def validate_english_text(
+    raw_text: str,
+    alternatives: Optional[List[Dict[str, Any]]] = None,
+    confidence: float = 1.0,
+) -> Tuple[str, str, bool]:
+    """Return (raw_text, validated_text, was_corrected).
+
+    Despite the historical function name, this helper is safe for multilingual
+    input. It only accepts a narrowly constrained alternative for Latin text.
+    All other scripts are returned unchanged. The caller must retain raw_text.
+    """
+    raw = normalize_multilingual_text(raw_text)
+    if not raw:
+        return "", "", False
+
+    script = detect_unicode_script(raw)
+    if script not in {"latin", "numeric_symbol"}:
+        return raw, raw, False
+
+    raw_has_diacritics = has_latin_diacritics(raw)
+    raw_compact = re.sub(r"\s+", "", raw).casefold()
+
+    # Only spacing-equivalent alternatives are eligible. Do not substitute
+    # different words or choose another script based on confidence alone.
+    best_candidate = raw
+    best_confidence = float(confidence)
+
+    for alternative in alternatives or []:
+        candidate = normalize_multilingual_text(alternative.get("text", ""))
+        try:
+            candidate_confidence = float(alternative.get("confidence", 0.0))
+        except (TypeError, ValueError):
+            continue
+
+        if not candidate or candidate_confidence < 0.72:
+            continue
+        if detect_unicode_script(candidate) not in {"latin", "numeric_symbol"}:
+            continue
+        if not _same_numeric_evidence(raw, candidate):
+            continue
+        if raw_has_diacritics and not has_latin_diacritics(candidate):
+            continue
+        if not _preserves_proper_casing(raw, candidate):
+            continue
+        if re.sub(r"\s+", "", candidate).casefold() != raw_compact:
+            continue
+
+        # Prefer a higher-confidence reading only when the non-whitespace
+        # characters are exactly the same; this is spacing, not correction.
+        if candidate_confidence > best_confidence and candidate != raw:
+            best_candidate = candidate
+            best_confidence = candidate_confidence
+
+    return raw, best_candidate, best_candidate != raw
+
+
+# ---------------------------------------------------------------------------
+# Semantic role and similarity helpers
+# ---------------------------------------------------------------------------
+
+def classify_text_role(
+    text: str,
+    box_height: float,
+    median_height: float,
+    y_center_ratio: float,
+    in_table: bool = False,
+    in_graph: bool = False,
+) -> str:
+    """Classify a line using only geometric and typographic evidence."""
+    clean = (text or "").strip()
+    if in_table:
+        return "table_cell"
+    if in_graph:
+        return "graph_label"
+    if y_center_ratio >= 0.86 and len(clean) >= 18:
+        return "caption"
+    if re.match(r"^[•\-*▪▸►✓✔●○]\s*", clean):
+        return "bullet_point"
+    if median_height > 0:
+        ratio = float(box_height) / float(median_height)
+        if ratio >= 1.55 and y_center_ratio <= 0.22:
+            return "main_title"
+        if ratio >= 1.22 and len(clean) <= 65:
+            return "section_heading"
+        if clean.endswith((":", "：")) and len(clean) <= 55:
+            return "subheading"
+    return "paragraph"
+
+
+def text_similarity(a: str, b: str) -> float:
+    """Compute normalized Unicode similarity without transliteration."""
+    na = normalize_multilingual_text(a).casefold()
+    nb = normalize_multilingual_text(b).casefold()
+    if not na or not nb:
+        return 0.0
+    if na == nb:
+        return 1.0
+    return SequenceMatcher(None, na, nb).ratio()
+
+
+# ---------------------------------------------------------------------------
+# Geometry-aware row grouping
+# ---------------------------------------------------------------------------
+
+def _detection_geometry(det: Dict[str, Any]):
+    bbox = det.get("bbox_poly") or det.get("bbox") or []
+    if len(bbox) != 4:
+        return None
+    try:
+        xs = [float(point[0]) for point in bbox]
+        ys = [float(point[1]) for point in bbox]
+    except (TypeError, ValueError, IndexError):
+        return None
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    height = max(1.0, y_max - y_min)
+    return {
+        "x_min": x_min,
+        "x_max": x_max,
+        "y_min": y_min,
+        "y_max": y_max,
+        "y_center": (y_min + y_max) / 2.0,
+        "height": height,
+    }
+
+
+def _is_rtl_script(script: str) -> bool:
+    return script in {"arabic", "hebrew", "syriac", "thaana"}
+
+
+def group_detections_into_rows(
+    detections: List[Dict[str, Any]],
+    row_y_tolerance_ratio: float = 0.50,
+) -> List[List[Dict[str, Any]]]:
+    """Group detections by vertical alignment and order cells spatially.
+
+    Each detection is assigned to the closest compatible row rather than
+    the first compatible row. Original detection dictionaries are preserved.
+    """
+    if not detections:
+        return []
+
+    enriched = []
+    for original_index, detection in enumerate(detections):
+        geometry = _detection_geometry(detection)
+        if geometry is None:
+            continue
+        enriched.append((geometry, original_index, detection))
+
+    enriched.sort(key=lambda item: (item[0]["y_center"], item[0]["x_min"]))
+    rows = []
+
+    for geometry, original_index, detection in enriched:
+        compatible = []
+        for row_index, row in enumerate(rows):
+            row_center = sum(item[0]["y_center"] for item in row) / len(row)
+            row_height = sum(item[0]["height"] for item in row) / len(row)
+            tolerance = max(row_height, geometry["height"]) * max(0.0, row_y_tolerance_ratio)
+            distance = abs(geometry["y_center"] - row_center)
+            if distance <= tolerance:
+                compatible.append((distance, row_index))
+
+        item = (geometry, original_index, detection)
+        if compatible:
+            _, chosen_row = min(compatible, key=lambda value: value[0])
+            rows[chosen_row].append(item)
+        else:
+            rows.append([item])
+
+    output = []
+    for row in rows:
+        scripts = [
+            item[2].get("script") or detect_unicode_script(item[2].get("text", ""))
+            for item in row
+        ]
+        rtl_count = sum(_is_rtl_script(script) for script in scripts)
+        rtl_majority = rtl_count > len(scripts) / 2.0
+
+        # Keep spatial order. For predominantly RTL rows, reverse the
+        # horizontal order; do not reverse the characters within a string.
+        row.sort(
+            key=lambda item: item[0]["x_min"],
+            reverse=rtl_majority,
+        )
+        output.append([item[2] for item in row])
+
+    output.sort(
+        key=lambda row: min(
+            _detection_geometry(det)["y_center"]
+            for det in row
+            if _detection_geometry(det) is not None
+        )
+    )
+    return output
+
+
+# ---------------------------------------------------------------------------
+# Reading-order text formatting
+# ---------------------------------------------------------------------------
+
+def format_rows_as_text(
+    rows: List[List[Dict[str, Any]]],
+    min_confidence: float = 0.68,
+    column_separator: str = " | ",
+) -> Tuple[str, List[List[str]]]:
+    """Format rows while retaining repeated lines and structured cell values.
+
+    Repeated text is not deduplicated here: repetition may be genuine evidence
+    from separate visual positions or frames. Temporal deduplication belongs
+    in the evidence-consolidation stage where provenance is available.
+    """
+    lines: List[str] = []
+    structured_rows: List[List[str]] = []
+
+    for row in rows:
+        row_cells: List[str] = []
+        for detection in row:
+            try:
+                confidence = float(detection.get("confidence", 0.0))
+            except (TypeError, ValueError):
+                confidence = 0.0
+
+            text = normalize_multilingual_text(
+                detection.get("validated_text")
+                or detection.get("text", "")
+            )
+            if text and confidence >= min_confidence:
+                row_cells.append(text)
+
+        if not row_cells:
+            continue
+
+        structured_rows.append(row_cells)
+        lines.append(
+            column_separator.join(row_cells)
+            if len(row_cells) > 1
+            else row_cells[0]
+        )
+
+    return "\n".join(lines), structured_rows
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Location: pipeline.py
+# Filename: pipeline.py
+
+"""Video Intelligence Pipeline V3 orchestration.
+
+The pipeline deliberately keeps each selected keyframe's OCR evidence as an
+independent timeline record. Similar-looking text is not sufficient reason to
+remove a record: repeated text can occur in different visual regions or at
+meaningfully different times.
+"""
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List
+
+import cv2
+
+from config import (
+    VIDEO_FILE,
+    FRAMES_DIR,
+    FRAME_METADATA_PATH,
+    VISUAL_EVIDENCE_PATH,
+    OCR_CHECKPOINT_PATH,
+    UNIQUE_KEYFRAMES_DIR,
+    ENABLE_KEYFRAME_DEDUPLICATION,
+)
+from preprocessing.frame_extractor import VideoFrameExtractor
+from preprocessing.frame_quality_analyzer import FrameQualityAnalyzer
+from preprocessing.frame_selector import FrameSelector
+from ocr.paddleocr_processor import PaddleOCRProcessor
+from ocr.unified_frame_extractor import UnifiedFrameExtractor
+
+
+PIPELINE_SCHEMA_VERSION = 2
+
+
+def _compute_file_fingerprint(file_path: Path) -> str:
+    """Return a content-based fingerprint so stale OCR checkpoints are rejected."""
+    digest = hashlib.sha256()
+    with file_path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    """Write JSON through a temporary sibling file to avoid partial checkpoints."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    temporary_path.replace(path)
+
+
+def _load_ocr_checkpoint(
+    checkpoint_path: Path,
+    source_fingerprint: str,
+) -> Dict[str, Any]:
+    if not checkpoint_path.exists():
+        return {}
+    try:
+        data = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        if data.get("source_fingerprint") != source_fingerprint:
+            print("  New or changed video detected -> invalidating OCR checkpoint.")
+            return {}
+        if data.get("pipeline_schema_version") != PIPELINE_SCHEMA_VERSION:
+            print("  Checkpoint schema changed -> invalidating old OCR checkpoint.")
+            return {}
+        segments = data.get("segments", {})
+        return segments if isinstance(segments, dict) else {}
+    except (OSError, ValueError, TypeError):
+        print("  OCR checkpoint could not be read -> starting without cached OCR.")
+        return {}
+
+
+def _save_ocr_checkpoint(
+    checkpoint_path: Path,
+    source_fingerprint: str,
+    segments_map: Dict[str, Any],
+) -> None:
+    payload = {
+        "pipeline_schema_version": PIPELINE_SCHEMA_VERSION,
+        "source_fingerprint": source_fingerprint,
+        "segments": segments_map,
+    }
+    _atomic_write_json(checkpoint_path, payload)
+
+
+def _finalize_segment_verbatim(segment: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep extractor-formatted text; fallback without confidence filtering/dedup."""
+    result = dict(segment)
+    preformatted = result.get("combined_visual_text")
+    if isinstance(preformatted, str) and preformatted.strip():
+        return result
+
+    detections: List[Dict[str, Any]] = []
+    for field in (
+        "reconciled_detections",
+        "full_frame_detections",
+        "zoomed_region_detections",
+        "uncertain_detections",
+    ):
+        value = result.get(field, [])
+        if isinstance(value, list):
+            detections.extend(value)
+
+    # Prefer the reconciled collection when present; otherwise retain all raw
+    # full-frame and zoom detections. No fuzzy text deduplication is performed.
+    if result.get("reconciled_detections"):
+        detections = list(result["reconciled_detections"])
+    else:
+        detections = []
+        for field in ("full_frame_detections", "zoomed_region_detections"):
+            value = result.get(field, [])
+            if isinstance(value, list):
+                detections.extend(value)
+
+    lines = []
+    for detection in detections:
+        if not isinstance(detection, dict):
+            continue
+        text = detection.get("raw_text")
+        if text is None or not str(text).strip():
+            text = detection.get("text", "")
+        if str(text).strip():
+            lines.append(str(text))
+    result["combined_visual_text"] = "\n".join(lines)
+    return result
+
+
+def _preserve_timeline_events(
+    raw_timeline: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Assign stable event IDs without collapsing distinct source spans."""
+    events: List[Dict[str, Any]] = []
+    for event_id, source in enumerate(raw_timeline, start=1):
+        event = dict(source)
+        event["visual_event_id"] = event_id
+        event["source_span_count"] = 1
+        event["source_keyframes"] = (
+            [event["keyframe_file"]] if event.get("keyframe_file") else []
+        )
+        events.append(event)
+    return events
+
+
+def _export_unique_keyframes(
+    timeline: List[Dict[str, Any]],
+    frames_dir: Path,
+    export_dir: Path,
+) -> List[str]:
+    if export_dir.exists():
+        shutil.rmtree(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+
+    exported_files: List[str] = []
+    for event in timeline:
+        source_name = event.get("keyframe_file")
+        if not source_name:
+            continue
+        source_path = Path(frames_dir) / source_name
+        if not source_path.is_file():
+            event["keyframe_export_status"] = "source_file_missing"
+            continue
+
+        event_id = int(event.get("visual_event_id", len(exported_files) + 1))
+        destination_name = f"event_{event_id:04d}_{Path(source_name).name}"
+        shutil.copy2(source_path, Path(export_dir) / destination_name)
+        event["unique_keyframe_file"] = destination_name
+        event["keyframe_export_status"] = "exported"
+        exported_files.append(destination_name)
+
+    return exported_files
+
+
+def _build_video_audit(timeline: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Aggregate extractor audit counts; never invent a zero-loss result."""
+    keys = (
+        "total_detected_regions",
+        "regions_retained",
+        "regions_merged",
+        "regions_unresolved",
+        "regions_unexpectedly_lost",
+    )
+    totals = {key: 0 for key in keys}
+    audit_records = 0
+
+    for event in timeline:
+        audit = event.get("information_loss_audit")
+        if not isinstance(audit, dict):
+            continue
+        audit_records += 1
+        for key in keys:
+            value = audit.get(key)
+            if isinstance(value, (int, float)) and value >= 0:
+                totals[key] += int(value)
+
+    totals["events_with_audit"] = audit_records
+    totals["events_without_audit"] = len(timeline) - audit_records
+    totals["audit_complete"] = int(audit_records == len(timeline))
+    return totals
+
+
+def run_pipeline() -> None:
+    if VIDEO_FILE is None or not Path(VIDEO_FILE).exists():
+        raise FileNotFoundError(
+            "No video file found in input/. Please add an .mp4/.mov/.avi/.mkv video."
+        )
+
+    video_path = Path(VIDEO_FILE)
+    frames_dir = Path(FRAMES_DIR)
+    print("=" * 72)
+    print(f"VIDEO INTELLIGENCE PIPELINE V3 (MULTILINGUAL + LAYOUT) -> {video_path.name}")
+    print("=" * 72)
+
+    # Stage 1: extract every frame using the existing extractor.
+    print("\n[Stage 1] Extracting video frames...")
+    source_fingerprint = _compute_file_fingerprint(video_path)
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+
+    frame_extractor = VideoFrameExtractor(video_path, frames_dir)
+    metadata = frame_extractor.extract_frames()
+    metadata["source_fingerprint"] = source_fingerprint
+    _atomic_write_json(Path(FRAME_METADATA_PATH), metadata)
+    print(
+        f"  Extracted {metadata.get('total_frames', 0)} frames "
+        f"@ {metadata.get('fps', 0)} FPS"
+    )
+
+    # Stage 2: quality analysis and candidate selection.
+    print("\n[Stage 2] Analyzing frame quality & selecting keyframes...")
+    quality_analyzer = FrameQualityAnalyzer()
+    quality_metadata = quality_analyzer.analyze_all(frames_dir, metadata)
+
+    if ENABLE_KEYFRAME_DEDUPLICATION:
+        selector = FrameSelector()
+        segments, dedup_stats = selector.select_keyframes(
+            frames_dir, quality_metadata
+        )
+    else:
+        segments = [
+            {
+                "segment_id": idx,
+                "start_frame": frame["frame_index"],
+                "end_frame": frame["frame_index"],
+                "start_timestamp": frame["timestamp"],
+                "end_timestamp": frame["timestamp"],
+                "keyframe_index": frame["frame_index"],
+                "keyframe_file": frame["file_name"],
+                "sharpness": frame.get("sharpness", 0.0),
+            }
+            for idx, frame in enumerate(quality_metadata.get("frames", []), start=1)
+        ]
+        dedup_stats = {"enabled": False, "candidate_count": len(segments)}
+
+    print(f"  Selected {len(segments)} candidate keyframes.")
+
+    # Stage 3: OCR, with checkpoints keyed by the representative frame filename.
+    print("\n[Stage 3] Running multilingual and layout-aware OCR...")
+    ocr = PaddleOCRProcessor()
+    secondary_languages = getattr(ocr, "secondary_langs", {})
+    try:
+        secondary_count = len(secondary_languages)
+    except TypeError:
+        secondary_count = 0
+    print(f"  Language/script packs reported: {secondary_count + 1}")
+    unified_extractor = UnifiedFrameExtractor(ocr)
+
+    checkpoint_path = Path(OCR_CHECKPOINT_PATH)
+    checkpoint_map = _load_ocr_checkpoint(checkpoint_path, source_fingerprint)
+    raw_timeline: List[Dict[str, Any]] = []
+
+    for index, segment in enumerate(segments, start=1):
+        representative = segment.get("keyframe_file")
+        if not representative:
+            print(f"  [{index}/{len(segments)}] Skipped candidate without keyframe_file.")
+            continue
+
+        cached = checkpoint_map.get(representative)
+        if isinstance(cached, dict):
+            enriched = dict(cached)
+            # Refresh temporal/segment metadata from this run's selector output.
+            for key in (
+                "segment_id", "start_frame", "end_frame", "start_timestamp",
+                "end_timestamp", "keyframe_index", "keyframe_file", "sharpness",
+            ):
+                if key in segment:
+                    enriched[key] = segment[key]
+            enriched["checkpoint_reused"] = True
+        else:
+            frame_path = frames_dir / representative
+            frame = cv2.imread(str(frame_path))
+            if frame is None:
+                print(f"  [{index}/{len(segments)}] Could not read {representative}; skipped.")
+                continue
+            enriched = unified_extractor.extract_frame(frame, segment)
+            enriched["checkpoint_reused"] = False
+            checkpoint_map[representative] = enriched
+            _save_ocr_checkpoint(checkpoint_path, source_fingerprint, checkpoint_map)
+
+        enriched = _finalize_segment_verbatim(enriched)
+        raw_timeline.append(enriched)
+        scripts = ",".join(enriched.get("detected_scripts", [])) or "none"
+        text_value = enriched.get("combined_visual_text", "")
+        print(
+            f"  [{index}/{len(segments)}] {representative} "
+            f"({enriched.get('start_timestamp', 0)}s - "
+            f"{enriched.get('end_timestamp', 0)}s) | "
+            f"scripts=[{scripts}] | chars={len(text_value)}"
+        )
+
+    # Stage 4: retain one event per OCR span. No fuzzy cross-event text deletion.
+    print("\n[Stage 4] Preserving timeline events & exporting keyframes...")
+    timeline = _preserve_timeline_events(raw_timeline)
+    unique_keyframes = _export_unique_keyframes(
+        timeline, frames_dir, Path(UNIQUE_KEYFRAMES_DIR)
+    )
+    print(f"  Preserved {len(timeline)} individual visual events.")
+
+    all_scripts = sorted({
+        script
+        for event in timeline
+        for script in event.get("detected_scripts", [])
+        if isinstance(script, str)
+    })
+    video_audit = _build_video_audit(timeline)
+
+    # Stage 5: save structured evidence without ASCII escaping.
+    print("\n[Stage 5] Saving structured visual evidence JSON...")
+    final_output: Dict[str, Any] = {
+        "pipeline_schema_version": PIPELINE_SCHEMA_VERSION,
+        "video_source": metadata.get("video_name", video_path.name),
+        "video_duration_seconds": metadata.get("duration_seconds", 0.0),
+        "extracted_fps": metadata.get("extracted_fps", metadata.get("fps", 0.0)),
+        "total_extracted_frames": metadata.get("total_frames", 0),
+        "detected_scripts": all_scripts,
+        "adaptive_deduplication_stats": dedup_stats,
+        "information_loss_audit": video_audit,
+        "total_visual_events": len(timeline),
+        "unique_keyframes": unique_keyframes,
+        "visual_timeline": timeline,
+    }
+    _atomic_write_json(Path(VISUAL_EVIDENCE_PATH), final_output)
+
+    print(f"  Saved visual evidence -> {VISUAL_EVIDENCE_PATH}")
+    print(f"  Detected scripts across video: {all_scripts}")
+    print(f"  Audit: {video_audit}")
+    print("=" * 72)
+
+
+if __name__ == "__main__":
+    run_pipeline()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# Location: preprocessing/frame_quality_analyzer.py
+# Filename: frame_quality_analyzer.py
+
+"""Frame quality measurements for the Video Intelligence Pipeline V3.
+
+This stage annotates frame metadata; it does not select or delete frames.
+Unreadable images remain represented in the returned metadata so that a
+missing frame is visible to downstream auditing rather than silently omitted.
+"""
+
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import cv2
+import numpy as np
+
+
+class FrameQualityAnalyzer:
+    """Compute sharpness and adjacent-frame structural correlation."""
+
+    def _to_norm_gray(self, frame: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Return grayscale source and aspect-preserving 160px-wide thumbnail."""
+        if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0:
+            raise ValueError("Frame is empty or is not a valid image array")
+
+        if frame.ndim == 2:
+            gray = frame
+        elif frame.ndim == 3 and frame.shape[2] == 4:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGRA2GRAY)
+        elif frame.ndim == 3 and frame.shape[2] == 3:
+            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        else:
+            raise ValueError(f"Unsupported frame shape: {frame.shape}")
+
+        height, width = gray.shape[:2]
+        if height < 1 or width < 1:
+            raise ValueError("Frame has zero width or height")
+
+        scale = 160.0 / float(width)
+        thumb_height = max(1, int(round(height * scale)))
+        thumbnail = cv2.resize(
+            gray,
+            (160, thumb_height),
+            interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR,
+        )
+        return gray, thumbnail
+
+    @staticmethod
+    def _correlation(current: np.ndarray, previous: np.ndarray) -> Optional[float]:
+        """Calculate normalized correlation only for comparable thumbnail sizes."""
+        if current.shape != previous.shape or current.size == 0:
+            return None
+        try:
+            value = cv2.matchTemplate(current, previous, cv2.TM_CCOEFF_NORMED)[0][0]
+            if not np.isfinite(value):
+                return None
+            return float(np.clip(value, -1.0, 1.0))
+        except cv2.error:
+            return None
+
+    def analyze_all(
+        self,
+        frames_dir: Any,
+        frame_metadata: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Enrich every metadata record without dropping failed frame entries.
+
+        Existing metadata keys and frame fields are preserved. New measurement
+        fields explicitly distinguish a real zero from an unavailable value.
+        """
+        frames_path = Path(frames_dir)
+        source_frames = frame_metadata.get("frames", [])
+        if not isinstance(source_frames, list):
+            source_frames = []
+
+        previous_thumbnail: Optional[np.ndarray] = None
+        previous_frame_index: Optional[Any] = None
+        enriched = []
+        unreadable_count = 0
+        incomparable_count = 0
+
+        for item in source_frames:
+            if not isinstance(item, dict):
+                unreadable_count += 1
+                enriched.append({
+                    "source_metadata": item,
+                    "image_read_status": "invalid_metadata_record",
+                    "sharpness": None,
+                    "corr_to_prev": None,
+                    "quality_error": "Frame metadata record is not an object",
+                })
+                continue
+
+            record = dict(item)
+            file_name = record.get("file_name")
+            if not file_name:
+                unreadable_count += 1
+                record.update({
+                    "image_read_status": "missing_file_name",
+                    "sharpness": None,
+                    "corr_to_prev": None,
+                    "quality_error": "Metadata record has no file_name",
+                })
+                enriched.append(record)
+                continue
+
+            image_path = frames_path / str(file_name)
+            frame = cv2.imread(str(image_path), cv2.IMREAD_UNCHANGED)
+            if frame is None:
+                unreadable_count += 1
+                record.update({
+                    "image_read_status": "unreadable",
+                    "sharpness": None,
+                    "corr_to_prev": None,
+                    "quality_error": "Image could not be decoded",
+                })
+                enriched.append(record)
+                continue
+
+            try:
+                gray, thumbnail = self._to_norm_gray(frame)
+                sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                correlation = None
+                comparison_status = "no_previous_decoded_frame"
+
+                if previous_thumbnail is not None:
+                    correlation = self._correlation(thumbnail, previous_thumbnail)
+                    if correlation is None:
+                        incomparable_count += 1
+                        comparison_status = "incomparable_thumbnail_dimensions"
+                    else:
+                        comparison_status = "compared"
+
+                record.update({
+                    "image_read_status": "readable",
+                    "sharpness": round(sharpness, 2),
+                    "corr_to_prev": (
+                        round(correlation, 5) if correlation is not None else None
+                    ),
+                    "correlation_status": comparison_status,
+                    "correlation_previous_frame_index": previous_frame_index,
+                    "quality_error": None,
+                })
+                previous_thumbnail = thumbnail
+                previous_frame_index = record.get("frame_index")
+            except (ValueError, cv2.error, TypeError, OverflowError) as exc:
+                unreadable_count += 1
+                record.update({
+                    "image_read_status": "analysis_failed",
+                    "sharpness": None,
+                    "corr_to_prev": None,
+                    "correlation_status": "unavailable",
+                    "quality_error": f"{type(exc).__name__}: {exc}",
+                })
+
+            enriched.append(record)
+
+        result = dict(frame_metadata)
+        result["frames"] = enriched
+        result["quality_analysis"] = {
+            "input_frame_records": len(source_frames),
+            "output_frame_records": len(enriched),
+            "readable_frames": sum(
+                1 for frame in enriched
+                if isinstance(frame, dict)
+                and frame.get("image_read_status") == "readable"
+            ),
+            "unreadable_or_failed_frames": unreadable_count,
+            "incomparable_adjacent_frames": incomparable_count,
+            "frames_dropped": len(source_frames) - len(enriched),
+        }
+        return result
+
+
+
+
+
+
+
+
+
+
+
+
+# Modification date: 16 December 2026  
+**Purpose:** Explain the six-file modification session, the intended behaviour, how the stages connect, what the output means, and what must be validated before treating the changes as production-ready.
+
+> **Important status note**  
+> This README documents the delivered changes and the code that was available for inspection in this session. Syntax compilation is not the same as end-to-end testing. The complete six-file integration has **not** been demonstrated on a real video in this session. In particular, the exact delivered `frame_selector.py` and `paddleocr_processor.py` files were not available in the working directory for a fresh compatibility inspection while this README was prepared. Run the validation checklist at the end before relying on the output.
+
+---
+
+## 1. What we are trying to improve
+
+The pipeline converts a video into timestamped visual evidence. It is intended to preserve:
+
+- Text visible on slides, screens, subtitles, labels and packaging.
+- Numbers, decimal separators, currency symbols, units and punctuation.
+- Multiple scripts and Unicode characters.
+- OCR alternatives and uncertain readings, rather than silently choosing one reading.
+- Bounding boxes, source frame names, timestamps and layout relationships.
+- Separate visual events even when their text looks similar.
+
+The engineering priority for this modification is **high recall and traceable evidence**. Repeated or uncertain content should remain inspectable. This does not mean every character can be guaranteed correct: OCR quality still depends on resolution, focus, motion blur, occlusion, angle, contrast and the recognizer's supported scripts.
+
+## 2. The six files modified
+
+| # | File | Responsibility in the pipeline | Main change objective |
+|---|---|---|---|
+| 1 | `preprocessing/frame_selector.py` | Groups visually similar consecutive frames and chooses OCR candidates | Avoid losing short-lived visual changes while reducing redundant OCR work |
+| 2 | `ocr/paddleocr_processor.py` | Runs PaddleOCR recognition and returns text detections | Preserve script information, raw readings and alternative recognition candidates |
+| 3 | `ocr/unified_frame_extractor.py` | Performs full-frame and zoomed-region OCR and builds layout-aware evidence | Keep full-frame, zoomed, uncertain and reconciled detections available with geometry and provenance |
+| 4 | `ocr/text_postprocessor.py` | Provides Unicode, script, text-validation and reading-order helpers | Make text handling conservative so normalization does not silently rewrite content |
+| 5 | `pipeline.py` | Orchestrates extraction, OCR, checkpoints, timeline and final JSON | Preserve each selected event, avoid fuzzy cross-event deletion, and report audit coverage honestly |
+| 6 | `preprocessing/frame_quality_analyzer.py` | Measures frame sharpness and adjacent-frame similarity | Annotate frame quality without acting as a frame-deletion stage |
+
+The responsibilities above describe the design of the six-file update. The frame selector and PaddleOCR processor must still be checked against the exact versions installed in the project before confirming full integration.
+
+---
+
+## 3. Pipeline flow — from video to JSON
+
+```text
+Video in input/
+      |
+      v
+[1] Frame extraction
+    preprocessing/frame_extractor.py (existing module)
+      |  Saves frame images and frame metadata
+      v
+[2] Frame quality analysis
+    preprocessing/frame_quality_analyzer.py
+      |  Adds sharpness / correlation / read-status metadata
+      v
+[3] Frame selection and visual deduplication
+    preprocessing/frame_selector.py
+      |  Returns candidate spans and representative keyframes
+      v
+[4] OCR recognition
+    ocr/paddleocr_processor.py
+      |  Returns text, confidence, script and candidate readings
+      v
+[5] Unified visual extraction
+    ocr/unified_frame_extractor.py
+      |  Full-frame OCR + tile/zoom OCR + deskew where applicable
+      |  Reconciliation, geometry, reading order and structured regions
+      v
+[6] Conservative text helpers
+    ocr/text_postprocessor.py
+      |  Unicode normalization, script identification and row formatting
+      v
+[7] Timeline and evidence preservation
+    pipeline.py
+      |  Checkpointing, per-event records and keyframe export
+      v
+output/visual_evidence.json
+output/ocr_checkpoint.json
+output/frame_metadata.json
+output/unique_keyframes/
+```
+
+### Important distinction: frame deduplication versus event deletion
+
+There are two different operations:
+
+1. **Frame selection:** many nearly identical adjacent video frames may be represented by fewer OCR candidate frames. This is a compute-saving step. It must be sensitive to short-lived changes.
+2. **Timeline consolidation:** OCR results from candidate frames may look similar. The 16 December pipeline replacement no longer merges separate OCR spans merely because their text is identical or fuzzy-similar. Each processed span remains a separate timeline event.
+
+Therefore, frame selection can still reduce the number of frames sent to OCR. It is not the same as deleting OCR events after recognition. The selected keyframes and their source span metadata should be checked to ensure brief content changes are not missed.
+
+---
+
+## 4. File-by-file explanation
+
+### File 1 — `preprocessing/frame_selector.py`
+
+**Role:** Reduce redundant OCR calls while identifying frames that represent meaningful visual changes.
+
+The original selector in the supplied project used two visual signatures:
+
+- A low-frequency DCT perceptual hash (`pHash`) for global visual structure.
+- An Otsu-threshold/Canny edge representation for local stroke and edge changes.
+
+It compared consecutive frames, derived adaptive cutoffs using the median and median absolute deviation (MAD), grouped frames within a maximum time span, and selected the frame with the highest sharpness in each group.
+
+**Modification objective:** avoid assuming that one representative frame always captures every text state. A caption, price, subtitle or product label can change briefly while most of the image remains static. Selection should retain meaningful changes and preserve the frame/time metadata needed to trace a selected image back to the source video.
+
+**What to inspect in the delivered file:**
+
+- Does it keep the public method `select_keyframes(frames_dir, quality_metadata, max_span_sec=2.0)`?
+- Does each returned candidate contain `segment_id`, `start_frame`, `end_frame`, `start_timestamp`, `end_timestamp`, `keyframe_index`, `keyframe_file` and `sharpness`? `pipeline.py` expects these fields.
+- Does it preserve the original `file_name`, `frame_index`, `timestamp` and quality metadata where needed?
+- Does it report how many frames were considered, grouped, selected or unreadable?
+- Are short-lived changes protected from being grouped away?
+
+**Trade-off:** more candidates improve the chance of seeing brief content, but increase OCR runtime. Aggressive grouping saves time but risks missing short-lived text.
+
+### File 2 — `ocr/paddleocr_processor.py`
+
+**Role:** Convert an image or crop into OCR detections.
+
+The intended detection record carries more than a final text string. It should retain fields such as:
+
+- `text` — selected recognition text.
+- `raw_text` — original recognizer output.
+- `confidence` — recognizer confidence.
+- `bbox_poly` — polygon coordinates for the detected text.
+- `lang_pack` / `script` — recognizer pack and detected script where available.
+- `alternatives` / `recognition_candidates` — other model readings that may be useful when the primary reading is uncertain.
+
+**Modification objective:** keep alternative readings and script evidence instead of discarding them immediately. This is particularly important for visually similar glyphs across Latin, Cyrillic, CJK and other scripts, and for symbols such as decimal separators, currency signs, degree signs and comparison operators.
+
+**Compatibility requirement:** the processor must continue to expose `PaddleOCRProcessor()` and `extract_text(image)`, because the unified extractor and pipeline call those interfaces. The pipeline also reads `secondary_langs` if present, but uses `getattr` so the attribute may be absent.
+
+**Version warning:** PaddleOCR APIs differ across releases. Confirm the installed `paddleocr` and `paddlepaddle` versions and test the constructor and inference call on the secured laptop. A syntactically valid wrapper can still fail at runtime if its API arguments do not match the installed version.
+
+### File 3 — `ocr/unified_frame_extractor.py`
+
+**Role:** Combine full-frame OCR with targeted OCR of smaller regions, then produce evidence with spatial context.
+
+The delivered file's inspected implementation includes:
+
+- Full-frame OCR detections.
+- Tiled/zoomed region OCR.
+- Crop deskew and enhancement for angled text when applicable.
+- Geometry-based comparison of detections.
+- Candidate reconciliation that considers alternatives and numeric evidence.
+- Low-confidence detections recorded as uncertain evidence.
+- Reading-order blocks and structured table/graph-related output fields.
+
+The code preserves useful source fields such as `bbox_poly`, `text`, `raw_text`, `confidence`, `lang_pack`, `script`, `alternatives`, `recognition_candidates`, `region_bbox`, `tilt_angle` and `source_methods` where available.
+
+**Why keep separate evidence collections?**
+
+- `full_frame_detections` show what the recognizer saw at the original frame scale.
+- `zoomed_region_detections` show what was recovered from enlarged or tiled regions.
+- `uncertain_detections` make lower-confidence readings visible for later review.
+- `reconciled_detections` represent the extractor's region-level reconciliation, when emitted.
+
+These collections answer different questions. A final formatted text field alone cannot explain whether a character came from the full frame, a crop, or an alternative recognizer.
+
+**Important limitation:** a bounding-box overlap does not always mean two detections are duplicates. Adjacent words, overlapping line/word boxes, separate table cells and side-by-side panels can be close together. Reconciliation must use both geometry and text evidence, and raw detections should remain available for inspection.
+
+### File 4 — `ocr/text_postprocessor.py`
+
+**Role:** Provide reusable text and layout helpers without making aggressive language-specific corrections.
+
+The delivered file was syntax-compiled. Its functions include:
+
+| Function | Purpose |
+|---|---|
+| `normalize_multilingual_text` | Unicode NFC normalization and whitespace cleanup |
+| `detect_unicode_script` | Estimate the dominant Unicode script from character names |
+| `is_clean_latin_or_numeric` | Check whether text is within the supported Latin/numeric category |
+| `has_latin_diacritics` | Detect Latin characters with diacritics |
+| `validate_english_text` | Historical function name; applies conservative validation to Latin/numeric text and leaves other scripts unchanged |
+| `classify_text_role` | Geometric/typographic role such as title, paragraph, bullet, table cell or graph label |
+| `text_similarity` | Compare normalized Unicode strings without transliteration |
+| `group_detections_into_rows` | Group boxes by vertical alignment and order cells spatially |
+| `format_rows_as_text` | Produce text and structured row values while retaining repeated lines |
+
+**Conservative correction rule:** the validator does not replace a word with a different word just because an alternative has a higher confidence. It only accepts narrowly equivalent Latin/numeric alternatives where the non-whitespace characters and numeric evidence remain the same. Non-Latin scripts are returned unchanged by this helper.
+
+**Why this matters:** a recognizer may confuse `7.0%` with `70%`, lose an accent, change capitalization in a brand name, or substitute a visually similar character from another script. A speculative correction can make the output look cleaner while making it less faithful to the frame.
+
+**Reading-order limitation:** row grouping by vertical alignment is not a complete page-layout engine. Complex multi-column pages, panels, tables and mixed RTL/LTR content still need visual regression testing. A row sorter alone cannot guarantee correct semantic reading order for every layout.
+
+### File 5 — `pipeline.py`
+
+**Role:** Run the stages, manage checkpoints, preserve events and write the final JSON.
+
+The delivered replacement was inspected and syntax-compiled. Its main changes are:
+
+1. **Content-based video fingerprint** — computes SHA-256 over the video bytes. A changed input video invalidates an old OCR checkpoint.
+2. **Checkpoint schema version** — stores `pipeline_schema_version` and invalidates checkpoints created under a different schema.
+3. **Atomic JSON writes** — writes to a temporary sibling file and replaces the destination, reducing the chance of leaving a partially written JSON file after interruption.
+4. **Conservative text fallback** — if the extractor did not provide `combined_visual_text`, the pipeline builds it from available detections without a confidence threshold or fuzzy text deduplication. It prefers `raw_text` when present.
+5. **One timeline record per OCR span** — `_preserve_timeline_events` assigns event IDs and retains each source span independently instead of fuzzy-merging adjacent spans.
+6. **Source keyframe traceability** — each event records its `source_keyframes` list when a keyframe filename exists.
+7. **Keyframe export status** — exported files receive a `unique_keyframe_file` and `keyframe_export_status`; missing source images are explicitly marked.
+8. **Audit completeness fields** — `_build_video_audit` totals audit counters provided by the extractor and reports `events_with_audit`, `events_without_audit` and `audit_complete`.
+9. **Unicode JSON output** — uses `ensure_ascii=False` so scripts and symbols remain readable in the JSON file.
+
+**Important audit interpretation:** `regions_unexpectedly_lost` is only as meaningful as the extractor's audit counters. If the extractor does not emit an audit record, the pipeline reports that event as missing an audit. A complete audit record does not independently prove that OCR found every visible character; it only indicates that audit data was supplied for every event.
+
+**Important checkpoint detail:** the pipeline fingerprints the source video and versions the checkpoint schema. If OCR logic changes but the schema version is not changed, an old checkpoint could still be reused. When changing OCR behaviour or output structure, increment `PIPELINE_SCHEMA_VERSION` or remove the old checkpoint before testing.
+
+### File 6 — `preprocessing/frame_quality_analyzer.py`
+
+**Role:** Add quality measurements to frame metadata. This module does not perform keyframe selection.
+
+The delivered replacement was inspected. It:
+
+- Converts valid BGR, BGRA or grayscale frames to grayscale.
+- Creates an aspect-preserving thumbnail with a width of 160 pixels.
+- Computes Laplacian variance as a sharpness indicator.
+- Computes normalized correlation with the previous comparable thumbnail when possible.
+- Represents unavailable correlation as `None` rather than pretending it is a measured zero.
+- Preserves metadata records for invalid or unreadable frames and records read/measurement status.
+- Returns enriched frame metadata and summary counts.
+
+**How to interpret sharpness:** higher Laplacian variance often indicates more high-frequency detail, but it is not a universal measure of OCR readability. Noise, texture and compression artifacts can also increase the score. Compare frames from the same video and inspect representative examples.
+
+**How to interpret correlation:** a high adjacent-frame correlation suggests similar image structure; it does not prove that the text is identical. Small price or subtitle changes may occupy only a small part of the frame.
+
+---
+
+## 5. Important output files
+
+| Output | Meaning |
+|---|---|
+| `output/frame_metadata.json` | Video metadata and per-frame extraction information, including the source fingerprint |
+| `output/ocr_checkpoint.json` | Cached OCR result keyed by representative keyframe filename, plus source fingerprint and schema version |
+| `output/visual_evidence.json` | Final timeline and aggregated evidence/audit metadata |
+| `output/unique_keyframes/` | Exported representative frame images corresponding to final timeline events |
+
+### Main JSON fields
+
+The current `pipeline.py` writes these top-level fields:
+
+| Field | Meaning |
+|---|---|
+| `pipeline_schema_version` | Version of the pipeline output/checkpoint schema |
+| `video_source` | Input video filename |
+| `video_duration_seconds` | Duration from frame extraction metadata |
+| `extracted_fps` | Extracted frame rate metadata |
+| `total_extracted_frames` | Number of frames reported by the extractor |
+| `detected_scripts` | Union of script labels emitted by timeline events |
+| `adaptive_deduplication_stats` | Statistics returned by the frame selector, or disabled-mode stats |
+| `information_loss_audit` | Aggregated counters and audit coverage information |
+| `total_visual_events` | Number of preserved timeline records |
+| `unique_keyframes` | Exported keyframe filenames |
+| `visual_timeline` | Chronological event records and their OCR/layout evidence |
+
+Each timeline event may contain fields emitted by the extractor and selector, including timestamps, frame indices, `keyframe_file`, `sharpness`, `full_frame_detections`, `zoomed_region_detections`, `uncertain_detections`, `reconciled_detections`, `combined_visual_text`, `detected_scripts`, `structured_regions`, `reading_order_blocks`, `structured_tables`, `structured_graphs` and `information_loss_audit`. Not every field is guaranteed to be present on every event; inspect the actual JSON.
+
+---
+
+## 6. What this modification does NOT guarantee
+
+- It does not guarantee 100% character recognition on arbitrary video.
+- It does not guarantee that every brief visual state is selected; this depends on the selector and its thresholds.
+- It does not guarantee perfect reading order for complex layouts, tables, charts or mixed-direction scripts.
+- It does not make OCR confidence a calibrated probability of correctness.
+- It does not prove zero information loss merely because the audit reports zero unexpected losses.
+- It does not train a new OCR model or add a new visual detector.
+- It does not add cloud APIs or require a new third-party dependency by design; confirm the actual `requirements.txt` and installed environment remain unchanged.
+
+The goal is to make evidence loss less likely, visible and diagnosable—not to claim impossible certainty.
+
+---
+
+## 7. Installation and run instructions
+
+1. Keep a backup copy of the current project before replacing files.
+2. Put each replacement in the exact location shown in Section 2. Do not rename modules or move them to a different folder.
+3. Keep the existing `config.py`, `frame_extractor.py`, package `__init__.py` files and other modules unless a separately reviewed change is required.
+4. Put a test video in `input/` using one of the formats supported by the existing configuration (commonly `.mp4`, `.mov`, `.avi` or `.mkv`).
+5. Activate the project's existing virtual environment.
+6. Run the syntax checks below.
+7. Run the pipeline with `python pipeline.py` and inspect the console output and JSON.
+
+Do not install a different PaddleOCR version just to silence an error before checking the project's pinned dependencies. First record the installed versions and compare them with `requirements.txt`.
+
+---
+
+## 8. Validation checklist before trusting results
+
+### A. Syntax and import checks
+
+From the project root:
+
+```bash
+python -m py_compile pipeline.py
+python -m py_compile preprocessing/frame_selector.py
+python -m py_compile preprocessing/frame_quality_analyzer.py
+python -m py_compile ocr/paddleocr_processor.py
+python -m py_compile ocr/unified_frame_extractor.py
+python -m py_compile ocr/text_postprocessor.py
+```
+
+Then test imports in the same virtual environment:
+
+```bash
+python -c "from preprocessing.frame_selector import FrameSelector; from preprocessing.frame_quality_analyzer import FrameQualityAnalyzer; from ocr.paddleocr_processor import PaddleOCRProcessor; from ocr.unified_frame_extractor import UnifiedFrameExtractor; from ocr.text_postprocessor import validate_english_text; import pipeline; print('imports_ok')"
+```
+
+### B. Small-video integration check
+
+Use a short test video first. Confirm:
+
+- Frame extraction completes and `total_extracted_frames` is plausible.
+- `FrameQualityAnalyzer.analyze_all()` returns one metadata record for each input metadata record, including unreadable-frame statuses.
+- `FrameSelector.select_keyframes()` returns the keys required by `pipeline.py`.
+- `PaddleOCRProcessor.extract_text()` returns a list of dictionaries with valid text and polygon fields expected by `UnifiedFrameExtractor`.
+- The OCR extractor returns without exceptions and preserves full-frame, zoomed and uncertain detections where applicable.
+- `visual_timeline` timestamps are ordered and each event points to its source keyframe.
+- Unicode text is readable in `visual_evidence.json` (for example, Japanese, Chinese, Cyrillic, Arabic, accented Latin, currency symbols and decimal separators present in the test video).
+- Re-running the same video reuses valid checkpoint entries.
+- Changing the input video invalidates the checkpoint.
+- Removing or renaming a source frame results in a visible export status rather than a false successful export.
+
+### C. Evidence regression cases
+
+Create or use short clips that contain:
+
+1. A subtitle that appears for only a few frames.
+2. A price changing while the rest of the screen stays static.
+3. A decimal value such as `7.0%` or `34,2%`.
+4. Accented Latin text such as `Derméa` or `Hyaluronsäure`.
+5. Similar-looking characters from different scripts.
+6. A table with aligned rows and columns.
+7. Two side-by-side panels with different text.
+8. Arabic or another right-to-left line next to left-to-right content.
+9. Small angled packaging text.
+10. Repeated identical text at two different timestamps.
+
+For each case, compare the source frame with the JSON polygons and text. Record false positives, missed regions, character substitutions, duplicated fragments and reading-order errors. Use a fixed ground-truth annotation set and calculate CER, WER and region recall before claiming a measurable improvement.
+
+---
+
+## 9. Troubleshooting guide
+
+| Symptom | Likely area to inspect |
+|---|---|
+| `ImportError` for a class or function | File path, package `__init__.py`, function/class name mismatch |
+| PaddleOCR constructor argument error | Installed PaddleOCR version versus processor constructor |
+| OCR result parsing error | Shape/type returned by `PaddleOCR.ocr()` versus processor parser |
+| `keyframe_file` or timestamp missing | Frame selector output schema |
+| No OCR output for a frame | Image read status, processor result parsing, language model availability, frame resolution |
+| Too many repeated fragments | Full-frame/tile overlap and spatial reconciliation rules |
+| Missing brief subtitles or price changes | Frame selector grouping thresholds and maximum span |
+| Decimal separator changed | Recognition alternatives and region reconciliation; inspect raw detections |
+| Wrong reading order | XY-cut/row grouping, columns, RTL/LTR layout and bounding boxes |
+| Old OCR results appear after code changes | Checkpoint schema version and `output/ocr_checkpoint.json` |
+| Audit says incomplete | Inspect which timeline events lack `information_loss_audit` from the extractor |
+
+---
+
+## 10. Final status for 16 December 2026
+
+The six-file modification set has been delivered as individual replacements. The accessible replacements for `pipeline.py`, `frame_quality_analyzer.py`, `unified_frame_extractor.py` and `text_postprocessor.py` were inspected in the working environment; syntax compilation was reported for the delivered Python files. This README does **not** claim a complete end-to-end integration test.
+
+Before using the new pipeline on important videos, run the import and integration checks above and confirm the exact selector and PaddleOCR processor files are compatible with the existing project and installed PaddleOCR version.
+
+
+
+  
